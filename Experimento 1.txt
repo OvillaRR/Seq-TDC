@@ -1,0 +1,2690 @@
+# ============================================================
+# ============================================================
+# BACKTEST CLD EVENT-DRIVEN
+#
+# REQUISITOS QUE YA DEBEN EXISTIR:
+#
+# cartera_score
+# trx_score
+#
+# model2
+# vocabs
+# device
+#
+# CFG
+# SEQ_NUM_COLS
+# CAT_SEQ_COLS
+# STATIC_FEATURES
+#
+# pad_num_sequences
+# pad_cat_sequences
+#
+# El preprocessing / build_samples YA SE HIZO.
+#
+# ============================================================
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import torch
+
+
+# ============================================================
+# 0. HELPERS
+# ============================================================
+
+def _month_index(x):
+    x = pd.Timestamp(x)
+
+    return (
+        x.year * 12
+        +
+        x.month
+    )
+
+
+def _safe_float(x, default=0.0):
+
+    if pd.isna(x):
+        return default
+
+    return float(x)
+
+
+# ============================================================
+# 1. CONSTRUIR VECTOR STATIC DEL BUSINESS DATE INICIAL
+#
+# IMPORTANTE:
+# estas variables se congelan en t.
+#
+# De esta manera:
+#
+#    trx1 -> score1
+#    trx2 -> score2
+#    trx3 -> score3
+#
+# los cambios provienen del comportamiento transaccional.
+# ============================================================
+
+def build_static_at_cohort(
+    cohort_row,
+    start_asof
+):
+
+    # --------------------------------------------------------
+    # Edades calculadas en el ASOF inicial
+    # --------------------------------------------------------
+
+    account_age_days = 0.0
+
+    first_use_age_days = 0.0
+
+
+    if pd.notna(
+        cohort_row["open_date"]
+    ):
+
+        value = (
+            start_asof
+            -
+            pd.Timestamp(
+                cohort_row["open_date"]
+            )
+        ).days
+
+        account_age_days = float(
+            max(value, 0)
+        )
+
+
+    if pd.notna(
+        cohort_row["first_use_dt"]
+    ):
+
+        value = (
+            start_asof
+            -
+            pd.Timestamp(
+                cohort_row["first_use_dt"]
+            )
+        ).days
+
+        first_use_age_days = float(
+            max(value, 0)
+        )
+
+
+    static_dict = {
+
+        "nbalancee":
+            _safe_float(
+                cohort_row.get(
+                    "nbalancee",
+                    0.0
+                )
+            ),
+
+        "account_age_days":
+            account_age_days,
+
+        "first_use_age_days":
+            first_use_age_days,
+
+        "UTILL":
+            _safe_float(
+                cohort_row.get(
+                    "UTILL",
+                    0.0
+                )
+            )
+    }
+
+
+    static_vector = np.array(
+
+        [
+            static_dict[
+                feature
+            ]
+
+            for feature
+            in STATIC_FEATURES
+        ],
+
+        dtype=np.float32
+    )
+
+
+    return static_vector
+
+
+# ============================================================
+# 2. SCORE TRANSACCIÓN POR TRANSACCIÓN PARA UNA CUENTA
+#
+# A diferencia de score_transaction_path anterior:
+#
+# - recibe directamente la base de UNA cuenta
+# - congela static en business_date inicial
+# - procesa sólo las trx después del ASOF inicial
+# - puede scorear todas las trx futuras de una sola vez
+#
+# ============================================================
+
+@torch.no_grad()
+def score_account_events(
+
+    trx_account,
+
+    cohort_row,
+
+    start_asof,
+
+    end_asof,
+
+    model,
+
+    vocabs,
+
+    device
+
+):
+
+    model.eval()
+
+
+    # ========================================================
+    # ORDEN
+    # ========================================================
+
+    g = (
+
+        trx_account
+
+        .sort_values(
+            "txn_date"
+        )
+
+        .reset_index(
+            drop=True
+        )
+
+        .copy()
+    )
+
+
+    if len(g) == 0:
+
+        return pd.DataFrame()
+
+
+    # ========================================================
+    # POSICIÓN ABSOLUTA
+    # ========================================================
+
+    g[
+        "txn_number_absolute"
+    ] = np.arange(
+        1,
+        len(g) + 1
+    )
+
+
+    # ========================================================
+    # STATIC FIJO DESDE t
+    # ========================================================
+
+    static_vector = build_static_at_cohort(
+
+        cohort_row=
+            cohort_row,
+
+        start_asof=
+            start_asof
+    )
+
+
+    # ========================================================
+    # POSICIONES QUE QUEREMOS SCOREAR
+    #
+    # Sólo después del corte inicial.
+    # ========================================================
+
+    event_positions = g.index[
+
+        (
+            g[
+                "txn_date"
+            ]
+            >
+            start_asof
+        )
+        &
+        (
+            g[
+                "txn_date"
+            ]
+            <=
+            end_asof
+        )
+
+    ].tolist()
+
+
+    if len(
+        event_positions
+    ) == 0:
+
+        return pd.DataFrame()
+
+
+    num_sequences = []
+
+
+    cat_sequences = {
+
+        col: []
+
+        for col
+        in CAT_SEQ_COLS
+    }
+
+
+    event_metadata = []
+
+
+    # ========================================================
+    # CADA NUEVA TRANSACCIÓN GENERA UNA NUEVA SECUENCIA
+    # ========================================================
+
+    for pos in event_positions:
+
+        current_tx = (
+            g.iloc[
+                pos
+            ]
+        )
+
+
+        event_asof = pd.Timestamp(
+            current_tx[
+                "txn_date"
+            ]
+        )
+
+
+        # ====================================================
+        # TODA LA HISTORIA CONOCIDA HASTA ESA TRANSACCIÓN
+        # ====================================================
+
+        hist = (
+
+            g.iloc[
+                : pos + 1
+            ]
+
+            .tail(
+                CFG.max_seq_len
+            )
+
+            .copy()
+        )
+
+
+        # ====================================================
+        # HISTORIA MÍNIMA
+        # ====================================================
+
+        if (
+            len(hist)
+            <
+            CFG.min_txn_history
+        ):
+
+            continue
+
+
+        # ====================================================
+        # RECENCIA RESPECTO AL EVENTO ACTUAL
+        # ====================================================
+
+        hist[
+            "days_to_asof"
+        ] = (
+
+            (
+                event_asof
+                -
+                hist[
+                    "txn_date"
+                ]
+            )
+
+            .dt
+            .total_seconds()
+
+            /
+
+            86400.0
+        )
+
+
+        hist[
+            "days_to_asof"
+        ] = (
+
+            hist[
+                "days_to_asof"
+            ]
+
+            .clip(
+                lower=0
+            )
+
+            .astype(
+                np.float32
+            )
+        )
+
+
+        # ====================================================
+        # NUMÉRICAS
+        # ====================================================
+
+        seq_num = (
+
+            hist[
+                SEQ_NUM_COLS
+            ]
+
+            .to_numpy(
+                dtype=np.float32
+            )
+        )
+
+
+        num_sequences.append(
+            seq_num
+        )
+
+
+        # ====================================================
+        # CATEGÓRICAS
+        # ====================================================
+
+        for col in CAT_SEQ_COLS:
+
+            unk_id = (
+                vocabs[col]
+                .get(
+                    "<UNK>",
+                    1
+                )
+            )
+
+
+            ids = (
+
+                hist[col]
+
+                .astype(str)
+
+                .map(
+
+                    lambda x:
+
+                        vocabs[
+                            col
+                        ].get(
+                            x,
+                            unk_id
+                        )
+                )
+
+                .to_numpy(
+                    dtype=np.int64
+                )
+            )
+
+
+            cat_sequences[
+                col
+            ].append(
+                ids
+            )
+
+
+        # ====================================================
+        # METADATA DEL EVENTO
+        # ====================================================
+
+        event_metadata.append({
+
+            "NUM_CUENTA":
+                str(
+                    current_tx[
+                        "NUM_CUENTA"
+                    ]
+                ),
+
+            "txn_number":
+                int(
+                    current_tx[
+                        "txn_number_absolute"
+                    ]
+                ),
+
+            "txn_date":
+                event_asof,
+
+            "auth_amt":
+                _safe_float(
+                    current_tx.get(
+                        "auth_amt",
+                        np.nan
+                    ),
+                    default=np.nan
+                ),
+
+            "giro":
+                current_tx.get(
+                    "giro",
+                    None
+                ),
+
+            "merchant":
+                current_tx.get(
+                    "merchant",
+                    None
+                ),
+
+            "city":
+                current_tx.get(
+                    "city",
+                    None
+                ),
+
+            "sequence_length":
+                len(hist)
+        })
+
+
+    # ========================================================
+    # NINGÚN EVENTO CON HISTORIA SUFICIENTE
+    # ========================================================
+
+    if len(
+        num_sequences
+    ) == 0:
+
+        return pd.DataFrame()
+
+
+    # ========================================================
+    # PADDING
+    # ========================================================
+
+    X_num, lengths = pad_num_sequences(
+
+        num_sequences,
+
+        CFG.max_seq_len,
+
+        len(
+            SEQ_NUM_COLS
+        )
+    )
+
+
+    X_cat = {
+
+        col:
+            pad_cat_sequences(
+
+                cat_sequences[
+                    col
+                ],
+
+                CFG.max_seq_len
+            )
+
+        for col
+        in CAT_SEQ_COLS
+    }
+
+
+    # ========================================================
+    # REPETIR STATIC FIJO
+    # ========================================================
+
+    X_static = np.repeat(
+
+        static_vector[
+            None,
+            :
+        ],
+
+        repeats=
+            len(
+                num_sequences
+            ),
+
+        axis=0
+    )
+
+
+    # ========================================================
+    # TENSORES
+    # ========================================================
+
+    batch = {
+
+        "x_num":
+            torch.tensor(
+
+                X_num,
+
+                dtype=torch.float32,
+
+                device=device
+            ),
+
+        "x_static":
+            torch.tensor(
+
+                X_static,
+
+                dtype=torch.float32,
+
+                device=device
+            ),
+
+        "length":
+            torch.tensor(
+
+                lengths,
+
+                dtype=torch.long,
+
+                device=device
+            )
+    }
+
+
+    for col in CAT_SEQ_COLS:
+
+        batch[col] = torch.tensor(
+
+            X_cat[col],
+
+            dtype=torch.long,
+
+            device=device
+        )
+
+
+    # ========================================================
+    # SCORE
+    # ========================================================
+
+    logits = model(
+        batch
+    )
+
+
+    risk_score = (
+
+        torch.sigmoid(
+            logits
+        )
+
+        .detach()
+
+        .cpu()
+
+        .numpy()
+
+        .reshape(-1)
+    )
+
+
+    # ========================================================
+    # RESULTADO
+    # ========================================================
+
+    result = pd.DataFrame(
+        event_metadata
+    )
+
+
+    result[
+        "risk_score"
+    ] = risk_score
+
+
+    result[
+        "delta_score"
+    ] = (
+
+        result[
+            "risk_score"
+        ]
+        .diff()
+    )
+
+
+    result[
+        "delta_vs_start"
+    ] = (
+
+        result[
+            "risk_score"
+        ]
+
+        -
+
+        result[
+            "risk_score"
+        ]
+        .iloc[0]
+    )
+
+
+    result[
+        "delta_5trx"
+    ] = (
+
+        result[
+            "risk_score"
+        ]
+
+        -
+
+        result[
+            "risk_score"
+        ]
+        .shift(5)
+    )
+
+
+    return result
+
+
+# ============================================================
+# 3. BACKTEST COMPLETO DE UNA COHORTE
+# ============================================================
+
+def backtest_event_driven_cld(
+
+    business_date_eval,
+
+    cartera_score,
+
+    trx_score,
+
+    model,
+
+    vocabs,
+
+    device,
+
+    cutoff=0.30,
+
+    horizon_months=3,
+
+    bad_bucket_min=1,
+
+    line_increment_pct=0.20,
+
+    line_take_up=0.30,
+
+    blocked_good_pass_through=1.0,
+
+    business_date_is_month_label=True,
+
+    verbose_every=100
+
+):
+
+    # ========================================================
+    # COPIAS
+    # ========================================================
+
+    cartera = (
+        cartera_score
+        .copy()
+    )
+
+
+    trx = (
+        trx_score
+        .copy()
+    )
+
+
+    # ========================================================
+    # IDs
+    # ========================================================
+
+    cartera[
+        "NUM_CUENTA"
+    ] = (
+        cartera[
+            "NUM_CUENTA"
+        ]
+        .astype(str)
+    )
+
+
+    trx[
+        "NUM_CUENTA"
+    ] = (
+        trx[
+            "NUM_CUENTA"
+        ]
+        .astype(str)
+    )
+
+
+    # ========================================================
+    # FECHAS
+    # ========================================================
+
+    cartera[
+        "business_date"
+    ] = pd.to_datetime(
+        cartera[
+            "business_date"
+        ]
+    )
+
+
+    trx[
+        "txn_date"
+    ] = pd.to_datetime(
+        trx[
+            "txn_date"
+        ]
+    )
+
+
+    business_date_eval = pd.Timestamp(
+        business_date_eval
+    )
+
+
+    # ========================================================
+    # ASOF INICIAL
+    #
+    # Tu modelo usa MonthEnd si business_date representa
+    # el mes.
+    #
+    # Ejemplo:
+    #
+    # business_date = 2026-03-01
+    # asof          = 2026-03-31
+    # ========================================================
+
+    if business_date_is_month_label:
+
+        start_asof = (
+
+            business_date_eval
+
+            +
+
+            pd.offsets.MonthEnd(0)
+        )
+
+    else:
+
+        start_asof = (
+            business_date_eval
+        )
+
+
+    # ========================================================
+    # t+3
+    # ========================================================
+
+    horizon_date = (
+
+        business_date_eval
+
+        +
+
+        pd.DateOffset(
+            months=
+                horizon_months
+        )
+    )
+
+
+    if business_date_is_month_label:
+
+        end_asof = (
+
+            horizon_date
+
+            +
+
+            pd.offsets.MonthEnd(0)
+        )
+
+    else:
+
+        end_asof = (
+            horizon_date
+        )
+
+
+    eval_month_index = (
+        _month_index(
+            business_date_eval
+        )
+    )
+
+
+    horizon_month_index = (
+
+        eval_month_index
+
+        +
+
+        horizon_months
+    )
+
+
+    # ========================================================
+    # MONTH INDEX SI NO EXISTE
+    # ========================================================
+
+    if (
+        "month_index"
+        not in
+        cartera.columns
+    ):
+
+        cartera[
+            "month_index"
+        ] = (
+
+            cartera[
+                "business_date"
+            ].dt.year
+
+            *
+            12
+
+            +
+
+            cartera[
+                "business_date"
+            ].dt.month
+        )
+
+
+    # ========================================================
+    # 4. COHORTE:
+    #
+    # TODOS EMPIEZAN bucket = 0
+    # ========================================================
+
+    cohort = (
+
+        cartera[
+            (
+                cartera[
+                    "month_index"
+                ]
+                ==
+                eval_month_index
+            )
+            &
+            (
+                cartera[
+                    "bucket"
+                ]
+                ==
+                0
+            )
+        ]
+
+        .copy()
+    )
+
+
+    cohort = (
+
+        cohort
+
+        .sort_values(
+            "business_date"
+        )
+
+        .drop_duplicates(
+            "NUM_CUENTA",
+            keep="last"
+        )
+
+        .reset_index(
+            drop=True
+        )
+    )
+
+
+    print(
+        "========================================"
+    )
+
+    print(
+        "COHORTE EVENT-DRIVEN"
+    )
+
+    print(
+        "========================================"
+    )
+
+    print(
+        "Business date:",
+        business_date_eval.date()
+    )
+
+    print(
+        "ASOF inicial:",
+        start_asof.date()
+    )
+
+    print(
+        "Fin horizonte:",
+        end_asof.date()
+    )
+
+    print(
+        "Cuentas bucket=0:",
+        len(cohort)
+    )
+
+
+    # ========================================================
+    # 5. SNAPSHOT EXACTO t+3
+    # ========================================================
+
+    h3 = (
+
+        cartera[
+            cartera[
+                "month_index"
+            ]
+            ==
+            horizon_month_index
+        ]
+
+        .copy()
+    )
+
+
+    h3 = (
+
+        h3
+
+        .sort_values(
+            "business_date"
+        )
+
+        .drop_duplicates(
+            "NUM_CUENTA",
+            keep="last"
+        )
+    )
+
+
+    h3 = h3[
+        [
+            "NUM_CUENTA",
+            "business_date",
+            "bucket",
+            "nbalancee"
+        ]
+    ].rename(
+
+        columns={
+
+            "business_date":
+                "business_date_h3",
+
+            "bucket":
+                "bucket_h3",
+
+            "nbalancee":
+                "balance_h3"
+        }
+    )
+
+
+    # ========================================================
+    # Sólo outcome maduro.
+    # ========================================================
+
+    cohort = cohort.merge(
+
+        h3,
+
+        on="NUM_CUENTA",
+
+        how="inner"
+    )
+
+
+    print(
+        "Cuentas con t+3 observable:",
+        len(cohort)
+    )
+
+
+    # ========================================================
+    # 6. AGRUPAR BASES UNA SOLA VEZ
+    # ========================================================
+
+    trx_groups = {
+
+        account:
+            g.sort_values(
+                "txn_date"
+            )
+            .reset_index(
+                drop=True
+            )
+
+        for account, g
+        in trx.groupby(
+            "NUM_CUENTA",
+            sort=False
+        )
+    }
+
+
+    cartera_groups = {
+
+        account:
+            g.sort_values(
+                "month_index"
+            )
+            .reset_index(
+                drop=True
+            )
+
+        for account, g
+        in cartera.groupby(
+            "NUM_CUENTA",
+            sort=False
+        )
+    }
+
+
+    # ========================================================
+    # RESULTADOS
+    # ========================================================
+
+    account_results = []
+
+    event_results = []
+
+
+    # ========================================================
+    # 7. RECORRER TODA LA COHORTE
+    # ========================================================
+
+    for i, cohort_row in cohort.iterrows():
+
+        account = str(
+            cohort_row[
+                "NUM_CUENTA"
+            ]
+        )
+
+
+        # ====================================================
+        # OUTCOME t+3
+        # ====================================================
+
+        bucket_h3 = int(
+            cohort_row[
+                "bucket_h3"
+            ]
+        )
+
+
+        balance_h3 = max(
+
+            _safe_float(
+                cohort_row[
+                    "balance_h3"
+                ]
+            ),
+
+            0.0
+        )
+
+
+        bad_h3 = int(
+
+            bucket_h3
+
+            >=
+
+            bad_bucket_min
+        )
+
+
+        # ====================================================
+        # BALANCE Y UTILIZACIÓN EN t
+        # ====================================================
+
+        balance_t = max(
+
+            _safe_float(
+                cohort_row.get(
+                    "nbalancee",
+                    0.0
+                )
+            ),
+
+            0.0
+        )
+
+
+        utill_t = _safe_float(
+
+            cohort_row.get(
+                "UTILL",
+                np.nan
+            ),
+
+            default=np.nan
+        )
+
+
+        # ====================================================
+        # ESTIMAR LÍNEA DESDE:
+        #
+        # UTILL = balance / line
+        #
+        # line = balance / UTILL
+        # ====================================================
+
+        if (
+            pd.notna(
+                utill_t
+            )
+            and
+            utill_t > 0
+        ):
+
+            estimated_line_t = (
+
+                balance_t
+
+                /
+
+                utill_t
+            )
+
+        else:
+
+            estimated_line_t = (
+                np.nan
+            )
+
+
+        # ====================================================
+        # HISTORIA DE CARTERA
+        # ====================================================
+
+        cta_history = (
+            cartera_groups[
+                account
+            ]
+            if account
+            in cartera_groups
+            else pd.DataFrame()
+        )
+
+
+        # ====================================================
+        # VENTANA FUTURA DE CARTERA
+        # ====================================================
+
+        future_cartera = (
+
+            cta_history[
+                (
+                    cta_history[
+                        "month_index"
+                    ]
+                    >
+                    eval_month_index
+                )
+                &
+                (
+                    cta_history[
+                        "month_index"
+                    ]
+                    <=
+                    horizon_month_index
+                )
+            ]
+
+            .copy()
+        )
+
+
+        # ====================================================
+        # PRIMER BAD EN LOS PRÓXIMOS 3 MESES
+        # ====================================================
+
+        bad_rows = (
+
+            future_cartera[
+                future_cartera[
+                    "bucket"
+                ]
+                >=
+                bad_bucket_min
+            ]
+
+            .sort_values(
+                "month_index"
+            )
+        )
+
+
+        ever_bad_3m = int(
+            len(
+                bad_rows
+            ) > 0
+        )
+
+
+        first_bad_date = pd.NaT
+
+        first_bad_bucket = np.nan
+
+        pre_bad_date = pd.NaT
+
+        pre_bad_balance = np.nan
+
+
+        if ever_bad_3m:
+
+            first_bad_row = (
+                bad_rows.iloc[0]
+            )
+
+
+            first_bad_date = pd.Timestamp(
+                first_bad_row[
+                    "business_date"
+                ]
+            )
+
+
+            first_bad_bucket = int(
+                first_bad_row[
+                    "bucket"
+                ]
+            )
+
+
+            # =================================================
+            # ÚLTIMO SNAPSHOT ANTES DE ENTRAR A BUCKET >= 1
+            #
+            # Este es el nbalancee que dijiste que quieres
+            # considerar como exposición alcanzada sin
+            # tratamiento.
+            # =================================================
+
+            before_bad = (
+
+                cta_history[
+                    cta_history[
+                        "month_index"
+                    ]
+                    <
+                    int(
+                        first_bad_row[
+                            "month_index"
+                        ]
+                    )
+                ]
+
+                .sort_values(
+                    "month_index"
+                )
+            )
+
+
+            if len(
+                before_bad
+            ) > 0:
+
+                pre_bad = (
+                    before_bad.iloc[-1]
+                )
+
+
+                pre_bad_date = pd.Timestamp(
+                    pre_bad[
+                        "business_date"
+                    ]
+                )
+
+
+                pre_bad_balance = max(
+
+                    _safe_float(
+                        pre_bad[
+                            "nbalancee"
+                        ]
+                    ),
+
+                    0.0
+                )
+
+
+        # ====================================================
+        # SIN TRANSACCIONES
+        # ====================================================
+
+        if (
+            account
+            not in
+            trx_groups
+        ):
+
+            account_results.append({
+
+                "NUM_CUENTA":
+                    account,
+
+                "business_date":
+                    business_date_eval,
+
+                "bucket_t":
+                    0,
+
+                "balance_t":
+                    balance_t,
+
+                "UTILL_t":
+                    utill_t,
+
+                "estimated_line_t":
+                    estimated_line_t,
+
+                "bucket_h3":
+                    bucket_h3,
+
+                "balance_h3":
+                    balance_h3,
+
+                "bad_h3":
+                    bad_h3,
+
+                "ever_bad_3m":
+                    ever_bad_3m,
+
+                "first_bad_date":
+                    first_bad_date,
+
+                "first_bad_bucket":
+                    first_bad_bucket,
+
+                "pre_bad_date":
+                    pre_bad_date,
+
+                "pre_bad_balance":
+                    pre_bad_balance,
+
+                "n_events":
+                    0,
+
+                "crossed_cutoff":
+                    0,
+
+                "action":
+                    "NO_SCORE",
+
+                "trigger_date":
+                    pd.NaT,
+
+                "trigger_score":
+                    np.nan,
+
+                "trigger_balance_proxy":
+                    np.nan,
+
+                "avoidable_balance":
+                    0.0,
+
+                "blocked_good_spend":
+                    0.0,
+
+                "incremental_line":
+                    0.0,
+
+                "incremental_balance":
+                    0.0
+            })
+
+            continue
+
+
+        trx_account = (
+            trx_groups[
+                account
+            ]
+        )
+
+
+        # ====================================================
+        # 8. SCORE EVENT-DRIVEN
+        # ====================================================
+
+        events = score_account_events(
+
+            trx_account=
+                trx_account,
+
+            cohort_row=
+                cohort_row,
+
+            start_asof=
+                start_asof,
+
+            end_asof=
+                end_asof,
+
+            model=
+                model,
+
+            vocabs=
+                vocabs,
+
+            device=
+                device
+        )
+
+
+        # ====================================================
+        # SIN HISTORIA SUFICIENTE PARA SCORE
+        # ====================================================
+
+        if len(
+            events
+        ) == 0:
+
+            account_results.append({
+
+                "NUM_CUENTA":
+                    account,
+
+                "business_date":
+                    business_date_eval,
+
+                "bucket_t":
+                    0,
+
+                "balance_t":
+                    balance_t,
+
+                "UTILL_t":
+                    utill_t,
+
+                "estimated_line_t":
+                    estimated_line_t,
+
+                "bucket_h3":
+                    bucket_h3,
+
+                "balance_h3":
+                    balance_h3,
+
+                "bad_h3":
+                    bad_h3,
+
+                "ever_bad_3m":
+                    ever_bad_3m,
+
+                "first_bad_date":
+                    first_bad_date,
+
+                "first_bad_bucket":
+                    first_bad_bucket,
+
+                "pre_bad_date":
+                    pre_bad_date,
+
+                "pre_bad_balance":
+                    pre_bad_balance,
+
+                "n_events":
+                    0,
+
+                "crossed_cutoff":
+                    0,
+
+                "action":
+                    "NO_SCORE",
+
+                "trigger_date":
+                    pd.NaT,
+
+                "trigger_score":
+                    np.nan,
+
+                "trigger_balance_proxy":
+                    np.nan,
+
+                "avoidable_balance":
+                    0.0,
+
+                "blocked_good_spend":
+                    0.0,
+
+                "incremental_line":
+                    0.0,
+
+                "incremental_balance":
+                    0.0
+            })
+
+            continue
+
+
+        # ====================================================
+        # GUARDAR EVENTOS
+        # ====================================================
+
+        events[
+            "business_date_cohort"
+        ] = business_date_eval
+
+
+        events[
+            "cutoff"
+        ] = cutoff
+
+
+        event_results.append(
+            events
+        )
+
+
+        # ====================================================
+        # 9. PRIMER CRUCE
+        # ====================================================
+
+        crossings = (
+
+            events[
+                events[
+                    "risk_score"
+                ]
+                >=
+                cutoff
+            ]
+        )
+
+
+        crossed = int(
+            len(
+                crossings
+            ) > 0
+        )
+
+
+        # ====================================================
+        # ====================================================
+        # CASO A:
+        # NO CRUZA
+        #
+        # => GROW
+        # ====================================================
+        # ====================================================
+
+        if not crossed:
+
+            # ------------------------------------------------
+            # TODOS LOS QUE NO CRUZAN RECIBEN INCREMENTO.
+            #
+            # NO usamos el outcome futuro para elegirlos.
+            # ------------------------------------------------
+
+            if pd.notna(
+                estimated_line_t
+            ):
+
+                incremental_line = (
+
+                    estimated_line_t
+
+                    *
+
+                    line_increment_pct
+                )
+
+
+                incremental_balance = (
+
+                    incremental_line
+
+                    *
+
+                    line_take_up
+                )
+
+            else:
+
+                incremental_line = (
+                    np.nan
+                )
+
+                incremental_balance = (
+                    0.0
+                )
+
+
+            account_results.append({
+
+                "NUM_CUENTA":
+                    account,
+
+                "business_date":
+                    business_date_eval,
+
+                "bucket_t":
+                    0,
+
+                "balance_t":
+                    balance_t,
+
+                "UTILL_t":
+                    utill_t,
+
+                "estimated_line_t":
+                    estimated_line_t,
+
+                "bucket_h3":
+                    bucket_h3,
+
+                "balance_h3":
+                    balance_h3,
+
+                "bad_h3":
+                    bad_h3,
+
+                "ever_bad_3m":
+                    ever_bad_3m,
+
+                "first_bad_date":
+                    first_bad_date,
+
+                "first_bad_bucket":
+                    first_bad_bucket,
+
+                "pre_bad_date":
+                    pre_bad_date,
+
+                "pre_bad_balance":
+                    pre_bad_balance,
+
+                "n_events":
+                    len(events),
+
+                "crossed_cutoff":
+                    0,
+
+                "action":
+                    "GROW",
+
+                "trigger_date":
+                    pd.NaT,
+
+                "trigger_score":
+                    np.nan,
+
+                "max_score":
+                    events[
+                        "risk_score"
+                    ].max(),
+
+                "trigger_balance_proxy":
+                    np.nan,
+
+                "avoidable_balance":
+                    0.0,
+
+                "blocked_good_spend":
+                    0.0,
+
+                "incremental_line":
+                    incremental_line,
+
+                "incremental_balance":
+                    incremental_balance
+            })
+
+            continue
+
+
+        # ====================================================
+        # ====================================================
+        # CASO B:
+        # PRIMER CRUCE
+        #
+        # => BLOCK
+        # ====================================================
+        # ====================================================
+
+        trigger = (
+            crossings.iloc[0]
+        )
+
+
+        trigger_date = pd.Timestamp(
+            trigger[
+                "txn_date"
+            ]
+        )
+
+
+        trigger_score = float(
+            trigger[
+                "risk_score"
+            ]
+        )
+
+
+        trigger_txn_number = int(
+            trigger[
+                "txn_number"
+            ]
+        )
+
+
+        # ====================================================
+        # 10. CONSUMO POSITIVO DESDE t HASTA TRIGGER
+        #
+        # Esto nos sirve para aproximar el saldo en el
+        # momento de activar el bloqueo:
+        #
+        # balance_t + compras posteriores.
+        #
+        # NO incorpora pagos; es un proxy.
+        # ====================================================
+
+        trx_account2 = (
+            trx_account.copy()
+        )
+
+
+        trx_account2[
+            "positive_spend"
+        ] = (
+
+            pd.to_numeric(
+
+                trx_account2[
+                    "auth_amt"
+                ],
+
+                errors="coerce"
+            )
+
+            .fillna(0)
+
+            .clip(
+                lower=0
+            )
+        )
+
+
+        spend_to_trigger = (
+
+            trx_account2[
+                (
+                    trx_account2[
+                        "txn_date"
+                    ]
+                    >
+                    start_asof
+                )
+                &
+                (
+                    trx_account2[
+                        "txn_date"
+                    ]
+                    <=
+                    trigger_date
+                )
+            ][
+                "positive_spend"
+            ]
+            .sum()
+        )
+
+
+        trigger_balance_proxy = (
+
+            balance_t
+
+            +
+
+            spend_to_trigger
+        )
+
+
+        # ====================================================
+        # 11. EXPOSICIÓN EVITABLE
+        #
+        # Tu definición:
+        #
+        # último nbalancee sano antes de bucket >= 1
+        #
+        # menos
+        #
+        # exposición aproximada al momento del trigger.
+        #
+        # Ejemplo:
+        #
+        # trigger balance = 20k
+        # pre bad balance = 34k
+        #
+        # avoidable = 14k
+        # ====================================================
+
+        if (
+            ever_bad_3m
+            and
+            pd.notna(
+                pre_bad_balance
+            )
+            and
+            trigger_date
+            <
+            first_bad_date
+        ):
+
+            avoidable_balance = max(
+
+                pre_bad_balance
+
+                -
+
+                trigger_balance_proxy,
+
+                0.0
+            )
+
+        else:
+
+            avoidable_balance = (
+                0.0
+            )
+
+
+        # ====================================================
+        # 12. SI BLOQUEAMOS PERO NUNCA CAE:
+        #
+        # cuánto consumo sano potencialmente sacrificamos.
+        # ====================================================
+
+        spend_after_trigger = (
+
+            trx_account2[
+                (
+                    trx_account2[
+                        "txn_date"
+                    ]
+                    >
+                    trigger_date
+                )
+                &
+                (
+                    trx_account2[
+                        "txn_date"
+                    ]
+                    <=
+                    end_asof
+                )
+            ][
+                "positive_spend"
+            ]
+            .sum()
+        )
+
+
+        if (
+            ever_bad_3m
+            ==
+            0
+        ):
+
+            blocked_good_spend = (
+
+                spend_after_trigger
+
+                *
+
+                blocked_good_pass_through
+            )
+
+        else:
+
+            blocked_good_spend = (
+                0.0
+            )
+
+
+        account_results.append({
+
+            "NUM_CUENTA":
+                account,
+
+            "business_date":
+                business_date_eval,
+
+            "bucket_t":
+                0,
+
+            "balance_t":
+                balance_t,
+
+            "UTILL_t":
+                utill_t,
+
+            "estimated_line_t":
+                estimated_line_t,
+
+            "bucket_h3":
+                bucket_h3,
+
+            "balance_h3":
+                balance_h3,
+
+            "bad_h3":
+                bad_h3,
+
+            "ever_bad_3m":
+                ever_bad_3m,
+
+            "first_bad_date":
+                first_bad_date,
+
+            "first_bad_bucket":
+                first_bad_bucket,
+
+            "pre_bad_date":
+                pre_bad_date,
+
+            "pre_bad_balance":
+                pre_bad_balance,
+
+            "n_events":
+                len(events),
+
+            "crossed_cutoff":
+                1,
+
+            "action":
+                "BLOCK",
+
+            "trigger_date":
+                trigger_date,
+
+            "trigger_txn_number":
+                trigger_txn_number,
+
+            "trigger_score":
+                trigger_score,
+
+            "max_score":
+                events[
+                    "risk_score"
+                ].max(),
+
+            "spend_to_trigger":
+                spend_to_trigger,
+
+            "trigger_balance_proxy":
+                trigger_balance_proxy,
+
+            "avoidable_balance":
+                avoidable_balance,
+
+            "blocked_good_spend":
+                blocked_good_spend,
+
+            "incremental_line":
+                0.0,
+
+            "incremental_balance":
+                0.0
+        })
+
+
+        if (
+            verbose_every is not None
+            and
+            (i + 1)
+            %
+            verbose_every
+            ==
+            0
+        ):
+
+            print(
+                f"{i+1:,} / "
+                f"{len(cohort):,}"
+            )
+
+
+    # ========================================================
+    # 13. RESULTADO CUENTA
+    # ========================================================
+
+    result = pd.DataFrame(
+        account_results
+    )
+
+
+    # ========================================================
+    # EVENTOS
+    # ========================================================
+
+    if len(
+        event_results
+    ) > 0:
+
+        events_all = pd.concat(
+
+            event_results,
+
+            ignore_index=True
+        )
+
+    else:
+
+        events_all = pd.DataFrame()
+
+
+    # ========================================================
+    # 14. CONFUSION MATRIX
+    #
+    # outcome:
+    # alguna vez bucket >= 1 dentro de horizonte.
+    # ========================================================
+
+    result[
+        "TP"
+    ] = (
+
+        (
+            result[
+                "action"
+            ]
+            ==
+            "BLOCK"
+        )
+
+        &
+
+        (
+            result[
+                "ever_bad_3m"
+            ]
+            ==
+            1
+        )
+    ).astype(int)
+
+
+    result[
+        "FP"
+    ] = (
+
+        (
+            result[
+                "action"
+            ]
+            ==
+            "BLOCK"
+        )
+
+        &
+
+        (
+            result[
+                "ever_bad_3m"
+            ]
+            ==
+            0
+        )
+    ).astype(int)
+
+
+    result[
+        "FN"
+    ] = (
+
+        (
+            result[
+                "action"
+            ]
+            ==
+            "GROW"
+        )
+
+        &
+
+        (
+            result[
+                "ever_bad_3m"
+            ]
+            ==
+            1
+        )
+    ).astype(int)
+
+
+    result[
+        "TN"
+    ] = (
+
+        (
+            result[
+                "action"
+            ]
+            ==
+            "GROW"
+        )
+
+        &
+
+        (
+            result[
+                "ever_bad_3m"
+            ]
+            ==
+            0
+        )
+    ).astype(int)
+
+
+    # ========================================================
+    # ========================================================
+    # 15. BALANCE CONTRAFACTUAL
+    # ========================================================
+    # ========================================================
+
+    result[
+        "balance_h3_cf"
+    ] = (
+
+        result[
+            "balance_h3"
+        ]
+        .copy()
+    )
+
+
+    # ========================================================
+    # BLOCK + FUTURO BAD
+    #
+    # Reducimos la exposición que estimamos que se habría
+    # evitado.
+    # ========================================================
+
+    mask_block_bad = (
+
+        (
+            result[
+                "action"
+            ]
+            ==
+            "BLOCK"
+        )
+
+        &
+
+        (
+            result[
+                "ever_bad_3m"
+            ]
+            ==
+            1
+        )
+    )
+
+
+    result.loc[
+        mask_block_bad,
+        "balance_h3_cf"
+    ] = np.maximum(
+
+        result.loc[
+            mask_block_bad,
+            "balance_h3"
+        ]
+
+        -
+
+        result.loc[
+            mask_block_bad,
+            "avoidable_balance"
+        ],
+
+        0.0
+    )
+
+
+    # ========================================================
+    # BLOCK + NO BAD
+    #
+    # Penalizamos el denominator por negocio sano
+    # que hipotéticamente bloqueamos.
+    # ========================================================
+
+    mask_block_good = (
+
+        (
+            result[
+                "action"
+            ]
+            ==
+            "BLOCK"
+        )
+
+        &
+
+        (
+            result[
+                "ever_bad_3m"
+            ]
+            ==
+            0
+        )
+    )
+
+
+    result.loc[
+        mask_block_good,
+        "balance_h3_cf"
+    ] = np.maximum(
+
+        result.loc[
+            mask_block_good,
+            "balance_h3"
+        ]
+
+        -
+
+        result.loc[
+            mask_block_good,
+            "blocked_good_spend"
+        ],
+
+        0.0
+    )
+
+
+    # ========================================================
+    # GROW
+    #
+    # TODOS los que nunca cruzaron reciben crecimiento.
+    #
+    # Si alguno después cayó en mora, el incremento también
+    # aumentará su saldo malo. Eso es intencional:
+    # queremos medir el riesgo real de la política.
+    # ========================================================
+
+    mask_grow = (
+
+        result[
+            "action"
+        ]
+        ==
+        "GROW"
+    )
+
+
+    result.loc[
+        mask_grow,
+        "balance_h3_cf"
+    ] = (
+
+        result.loc[
+            mask_grow,
+            "balance_h3"
+        ]
+
+        +
+
+        result.loc[
+            mask_grow,
+            "incremental_balance"
+        ]
+    )
+
+
+    # ========================================================
+    # 16. SALDO MALO EN t+3
+    # ========================================================
+
+    result[
+        "bad_balance_actual"
+    ] = np.where(
+
+        result[
+            "bucket_h3"
+        ]
+        >=
+        bad_bucket_min,
+
+        result[
+            "balance_h3"
+        ],
+
+        0.0
+    )
+
+
+    result[
+        "bad_balance_cf"
+    ] = np.where(
+
+        result[
+            "bucket_h3"
+        ]
+        >=
+        bad_bucket_min,
+
+        result[
+            "balance_h3_cf"
+        ],
+
+        0.0
+    )
+
+
+    # ========================================================
+    # 17. OVER ACTUAL
+    # ========================================================
+
+    total_balance_actual = (
+
+        result[
+            "balance_h3"
+        ]
+        .sum()
+    )
+
+
+    total_bad_actual = (
+
+        result[
+            "bad_balance_actual"
+        ]
+        .sum()
+    )
+
+
+    over_actual = (
+
+        total_bad_actual
+
+        /
+
+        total_balance_actual
+
+        if total_balance_actual > 0
+
+        else np.nan
+    )
+
+
+    # ========================================================
+    # OVER CONTRAFACTUAL
+    # ========================================================
+
+    total_balance_cf = (
+
+        result[
+            "balance_h3_cf"
+        ]
+        .sum()
+    )
+
+
+    total_bad_cf = (
+
+        result[
+            "bad_balance_cf"
+        ]
+        .sum()
+    )
+
+
+    over_cf = (
+
+        total_bad_cf
+
+        /
+
+        total_balance_cf
+
+        if total_balance_cf > 0
+
+        else np.nan
+    )
+
+
+    # ========================================================
+    # 18. MÉTRICAS DE CLASIFICACIÓN
+    # ========================================================
+
+    TP = result[
+        "TP"
+    ].sum()
+
+
+    FP = result[
+        "FP"
+    ].sum()
+
+
+    FN = result[
+        "FN"
+    ].sum()
+
+
+    TN = result[
+        "TN"
+    ].sum()
+
+
+    recall = (
+
+        TP
+        /
+        (TP + FN)
+
+        if (
+            TP + FN
+        ) > 0
+
+        else np.nan
+    )
+
+
+    precision = (
+
+        TP
+        /
+        (TP + FP)
+
+        if (
+            TP + FP
+        ) > 0
+
+        else np.nan
+    )
+
+
+    # ========================================================
+    # 19. RESUMEN
+    # ========================================================
+
+    summary = pd.DataFrame({
+
+        "metric": [
+
+            "cohort_accounts",
+
+            "scored_accounts",
+
+            "block_accounts",
+
+            "grow_accounts",
+
+            "no_score_accounts",
+
+            "TP",
+
+            "FP",
+
+            "FN",
+
+            "TN",
+
+            "precision",
+
+            "recall",
+
+            "avoidable_bad_exposure",
+
+            "blocked_good_spend",
+
+            "incremental_line",
+
+            "incremental_balance",
+
+            "balance_actual_h3",
+
+            "bad_balance_actual_h3",
+
+            "OVER_actual",
+
+            "balance_counterfactual_h3",
+
+            "bad_balance_counterfactual_h3",
+
+            "OVER_counterfactual",
+
+            "OVER_improvement_bps"
+        ],
+
+        "value": [
+
+            len(result),
+
+            (
+                result[
+                    "action"
+                ]
+                !=
+                "NO_SCORE"
+            ).sum(),
+
+            (
+                result[
+                    "action"
+                ]
+                ==
+                "BLOCK"
+            ).sum(),
+
+            (
+                result[
+                    "action"
+                ]
+                ==
+                "GROW"
+            ).sum(),
+
+            (
+                result[
+                    "action"
+                ]
+                ==
+                "NO_SCORE"
+            ).sum(),
+
+            TP,
+
+            FP,
+
+            FN,
+
+            TN,
+
+            precision,
+
+            recall,
+
+            result[
+                "avoidable_balance"
+            ].sum(),
+
+            result[
+                "blocked_good_spend"
+            ].sum(),
+
+            result[
+                "incremental_line"
+            ]
+            .fillna(0)
+            .sum(),
+
+            result[
+                "incremental_balance"
+            ].sum(),
+
+            total_balance_actual,
+
+            total_bad_actual,
+
+            over_actual,
+
+            total_balance_cf,
+
+            total_bad_cf,
+
+            over_cf,
+
+            (
+                over_actual
+                -
+                over_cf
+            )
+            *
+            10000
+        ]
+    })
+
+
+    return (
+        result,
+        events_all,
+        summary
+    )
