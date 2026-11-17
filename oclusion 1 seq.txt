@@ -1,0 +1,2241 @@
+# ============================================================
+# EXPLICABILIDAD LOCAL PARA MODELO SECUENCIAL TDC
+# Compatible con GRU / LSTM
+#
+# EXPLICA:
+#
+# 1) TRANSACCIONES:
+#    ¿Qué pasa con el score si elimino una transacción?
+#
+# 2) TRAYECTORIA:
+#    ¿Cómo cambia el riesgo conforme llegan transacciones?
+#
+# 3) ESTÁTICAS:
+#    ¿Qué variables estructurales empujan el score?
+#
+# REQUIERE QUE EL MODELO RECIBA:
+#
+# batch = {
+#     "x_num": ...,
+#     "x_static": ...,
+#     "length": ...,
+#     "giro_r": ...,
+#     "merchant_r": ...,
+#     "city_r": ...,
+#     "giro_city_r": ...,
+#     "giro_amount_bin_r": ...
+# }
+#
+# Y DEVUELVA:
+#
+# logits = model(batch)
+#
+# ============================================================
+
+import os
+import numpy as np
+import pandas as pd
+import torch
+import matplotlib.pyplot as plt
+
+
+# ============================================================
+# CONFIGURACIÓN
+# ============================================================
+
+# Deben coincidir con entrenamiento
+
+SEQ_NUM_COLS_EXPLAIN = [
+    "amount_log",
+    "delta_days",
+    "day_of_week",
+    "is_weekend",
+    "days_to_asof"
+]
+
+CAT_SEQ_COLS_EXPLAIN = [
+    "giro_r",
+    "merchant_r",
+    "city_r",
+    "giro_city_r",
+    "giro_amount_bin_r"
+]
+
+
+# ============================================================
+# 1. SCORE DE UN SOLO CLIENTE
+# ============================================================
+
+@torch.no_grad()
+def score_single_model(
+    model,
+    batch,
+    device
+):
+    """
+    Funciona igual para GRU o LSTM.
+
+    Devuelve:
+        logit
+        probabilidad
+    """
+
+    model.eval()
+
+    batch_device = {}
+
+    for k, v in batch.items():
+
+        if k == "y":
+            continue
+
+        if torch.is_tensor(v):
+            batch_device[k] = v.to(device)
+
+    logits = model(batch_device)
+
+    logits = logits.reshape(-1)
+
+    probs = torch.sigmoid(logits)
+
+    return (
+        float(logits[0].detach().cpu()),
+        float(probs[0].detach().cpu())
+    )
+
+
+# ============================================================
+# 2. OBTENER MUESTRA DEL DATASET
+# ============================================================
+
+def get_customer_batch(
+    ds,
+    sample_idx,
+    device
+):
+    """
+    Extrae una observación del Dataset.
+
+    sample_idx corresponde a la posición dentro de:
+        train_dataset
+        val_dataset
+        test_dataset
+    """
+
+    sample_idx = int(sample_idx)
+
+    sample = ds[sample_idx]
+
+    batch = {}
+
+    for k, v in sample.items():
+
+        if k == "y":
+            continue
+
+        if torch.is_tensor(v):
+
+            batch[k] = (
+                v
+                .unsqueeze(0)
+                .to(device)
+            )
+
+    return sample, batch
+
+
+# ============================================================
+# 3. RECUPERAR HISTORIAL REAL
+# ============================================================
+
+def get_sample_transactions(
+    sample_idx,
+    sample_keys,
+    df_b_model,
+    max_seq_len=100
+):
+    """
+    Recupera las mismas transacciones disponibles
+    para NUM_CUENTA x business_date.
+
+    sample_keys debe ser:
+        keys_train
+        keys_val
+        keys_test
+
+    según el Dataset que estés explicando.
+    """
+
+    sample_idx = int(sample_idx)
+
+    account, asof = sample_keys[sample_idx]
+
+    asof = pd.Timestamp(asof)
+
+    cutoff_exclusive = (
+        asof.normalize()
+        +
+        pd.Timedelta(days=1)
+    )
+
+    hist = (
+        df_b_model[
+            (df_b_model["NUM_CUENTA"] == account)
+            &
+            (
+                df_b_model["txn_date"]
+                <
+                cutoff_exclusive
+            )
+        ]
+        .sort_values("txn_date")
+        .tail(max_seq_len)
+        .copy()
+    )
+
+    # --------------------------------------------------------
+    # Days to ASOF exactamente como entrenamiento
+    # --------------------------------------------------------
+
+    hist["days_to_asof"] = (
+        (
+            cutoff_exclusive
+            -
+            hist["txn_date"]
+        )
+        .dt
+        .total_seconds()
+        /
+        86400
+    )
+
+    hist["days_to_asof"] = (
+        hist["days_to_asof"]
+        .clip(lower=0)
+        .astype(np.float32)
+    )
+
+    return (
+        account,
+        asof,
+        hist
+    )
+
+
+# ============================================================
+# 4. RECALCULAR VARIABLES TEMPORALES
+# ============================================================
+
+def recalculate_temporal_features(
+    hist,
+    asof
+):
+    """
+    Después de eliminar una transacción debemos recalcular
+    delta_days porque la transacción anterior puede cambiar.
+    """
+
+    hist = (
+        hist
+        .sort_values("txn_date")
+        .copy()
+    )
+
+    # --------------------------------------------------------
+    # delta_days
+    # --------------------------------------------------------
+
+    previous_date = (
+        hist["txn_date"]
+        .shift(1)
+    )
+
+    hist["delta_days"] = (
+        (
+            hist["txn_date"]
+            -
+            previous_date
+        )
+        .dt
+        .total_seconds()
+        /
+        86400
+    )
+
+    hist["delta_days"] = (
+        hist["delta_days"]
+        .fillna(0.0)
+        .clip(lower=0)
+        .astype(np.float32)
+    )
+
+    # --------------------------------------------------------
+    # day_of_week
+    # --------------------------------------------------------
+
+    hist["day_of_week"] = (
+        hist["txn_date"]
+        .dt
+        .dayofweek
+        .astype(np.float32)
+    )
+
+    # --------------------------------------------------------
+    # weekend
+    # --------------------------------------------------------
+
+    hist["is_weekend"] = (
+        hist["day_of_week"]
+        .isin([5, 6])
+        .astype(np.float32)
+    )
+
+    # --------------------------------------------------------
+    # days_to_asof
+    # --------------------------------------------------------
+
+    cutoff_exclusive = (
+        pd.Timestamp(asof).normalize()
+        +
+        pd.Timedelta(days=1)
+    )
+
+    hist["days_to_asof"] = (
+        (
+            cutoff_exclusive
+            -
+            hist["txn_date"]
+        )
+        .dt
+        .total_seconds()
+        /
+        86400
+    )
+
+    hist["days_to_asof"] = (
+        hist["days_to_asof"]
+        .clip(lower=0)
+        .astype(np.float32)
+    )
+
+    return hist
+
+
+# ============================================================
+# 5. CONSTRUIR BATCH DESDE HISTORIAL
+# ============================================================
+
+def build_batch_from_history(
+    hist,
+    original_batch,
+    vocabs,
+    device,
+    seq_num_cols,
+    cat_seq_cols,
+    max_seq_len=100
+):
+    """
+    Reconstruye exactamente la entrada secuencial.
+
+    Mantiene x_static original.
+    """
+
+    hist = (
+        hist
+        .sort_values("txn_date")
+        .tail(max_seq_len)
+        .copy()
+    )
+
+    L = len(hist)
+
+    if L < 1:
+        raise ValueError(
+            "No puede construirse secuencia vacía."
+        )
+
+    # ========================================================
+    # NUMÉRICAS
+    # ========================================================
+
+    seq_num = (
+        hist[seq_num_cols]
+        .to_numpy(
+            dtype=np.float32
+        )
+    )
+
+    x_num = np.zeros(
+        (
+            max_seq_len,
+            len(seq_num_cols)
+        ),
+        dtype=np.float32
+    )
+
+    # RIGHT PADDING
+    x_num[:L] = seq_num
+
+    # ========================================================
+    # BATCH
+    # ========================================================
+
+    new_batch = {
+
+        "x_num":
+            torch.tensor(
+                x_num,
+                dtype=torch.float32,
+                device=device
+            ).unsqueeze(0),
+
+        "x_static":
+            original_batch[
+                "x_static"
+            ].clone(),
+
+        "length":
+            torch.tensor(
+                [L],
+                dtype=torch.long,
+                device=device
+            )
+    }
+
+    # ========================================================
+    # CATEGÓRICAS
+    # ========================================================
+
+    for col in cat_seq_cols:
+
+        ids = (
+            hist[col]
+            .astype(str)
+            .map(
+                lambda x:
+                    vocabs[col].get(
+                        x,
+                        vocabs[col]["<UNK>"]
+                    )
+            )
+            .to_numpy(
+                dtype=np.int64
+            )
+        )
+
+        padded = np.zeros(
+            max_seq_len,
+            dtype=np.int64
+        )
+
+        padded[:L] = ids
+
+        new_batch[col] = (
+            torch.tensor(
+                padded,
+                dtype=torch.long,
+                device=device
+            )
+            .unsqueeze(0)
+        )
+
+    return new_batch
+
+
+# ============================================================
+# 6. EXPLICACIÓN POR TRANSACCIÓN
+# ============================================================
+
+def explain_transactions_occlusion(
+    model,
+    ds,
+    sample_idx,
+    sample_keys,
+    df_b_model,
+    vocabs,
+    device,
+    seq_num_cols=SEQ_NUM_COLS_EXPLAIN,
+    cat_seq_cols=CAT_SEQ_COLS_EXPLAIN,
+    max_seq_len=100
+):
+    """
+    Para cada transacción:
+
+        score_original
+        -
+        score_sin_transacción
+
+    delta_logit > 0:
+        esa transacción subía el riesgo
+
+    delta_logit < 0:
+        esa transacción bajaba el riesgo
+    """
+
+    sample_idx = int(sample_idx)
+
+    # ========================================================
+    # SCORE ORIGINAL
+    # ========================================================
+
+    sample, original_batch = (
+        get_customer_batch(
+            ds,
+            sample_idx,
+            device
+        )
+    )
+
+    base_logit, base_prob = (
+        score_single_model(
+            model,
+            original_batch,
+            device
+        )
+    )
+
+    # ========================================================
+    # HISTORIAL
+    # ========================================================
+
+    (
+        account,
+        asof,
+        hist
+    ) = get_sample_transactions(
+        sample_idx=sample_idx,
+        sample_keys=sample_keys,
+        df_b_model=df_b_model,
+        max_seq_len=max_seq_len
+    )
+
+    hist = hist.copy()
+
+    # Guardamos un ID interno antes de eliminar
+    hist["_original_index"] = hist.index
+
+    rows = []
+
+    # ========================================================
+    # UNA TRANSACCIÓN A LA VEZ
+    # ========================================================
+
+    for txn_order in range(len(hist)):
+
+        original_row = (
+            hist.iloc[txn_order]
+        )
+
+        # ----------------------------------------------------
+        # ELIMINAR TRANSACCIÓN
+        # ----------------------------------------------------
+
+        cf_hist = (
+            hist
+            .drop(
+                hist.index[txn_order]
+            )
+            .copy()
+        )
+
+        # No podemos scorear secuencia vacía
+        if len(cf_hist) == 0:
+            continue
+
+        # ----------------------------------------------------
+        # RECALCULAR TIEMPO
+        # ----------------------------------------------------
+
+        cf_hist = (
+            recalculate_temporal_features(
+                cf_hist,
+                asof
+            )
+        )
+
+        # ----------------------------------------------------
+        # RECONSTRUIR BATCH
+        # ----------------------------------------------------
+
+        cf_batch = (
+            build_batch_from_history(
+                hist=cf_hist,
+                original_batch=
+                    original_batch,
+                vocabs=vocabs,
+                device=device,
+                seq_num_cols=
+                    seq_num_cols,
+                cat_seq_cols=
+                    cat_seq_cols,
+                max_seq_len=
+                    max_seq_len
+            )
+        )
+
+        # ----------------------------------------------------
+        # SCORE CONTRAFACTUAL
+        # ----------------------------------------------------
+
+        cf_logit, cf_prob = (
+            score_single_model(
+                model,
+                cf_batch,
+                device
+            )
+        )
+
+        # ====================================================
+        # CONTRIBUCIÓN
+        # ====================================================
+
+        delta_logit = (
+            base_logit
+            -
+            cf_logit
+        )
+
+        delta_prob = (
+            base_prob
+            -
+            cf_prob
+        )
+
+        rows.append({
+
+            "sample_idx":
+                sample_idx,
+
+            "NUM_CUENTA":
+                account,
+
+            "business_date":
+                asof,
+
+            "txn_order":
+                txn_order,
+
+            "txn_date":
+                original_row.get(
+                    "txn_date",
+                    pd.NaT
+                ),
+
+            "auth_amt":
+                original_row.get(
+                    "auth_amt",
+                    np.nan
+                ),
+
+            "giro":
+                original_row.get(
+                    "giro",
+                    ""
+                ),
+
+            "merchant":
+                original_row.get(
+                    "merchant",
+                    ""
+                ),
+
+            "city":
+                original_row.get(
+                    "city",
+                    ""
+                ),
+
+            "giro_r":
+                original_row.get(
+                    "giro_r",
+                    ""
+                ),
+
+            "merchant_r":
+                original_row.get(
+                    "merchant_r",
+                    ""
+                ),
+
+            "city_r":
+                original_row.get(
+                    "city_r",
+                    ""
+                ),
+
+            "amount_log":
+                original_row.get(
+                    "amount_log",
+                    np.nan
+                ),
+
+            "delta_days":
+                original_row.get(
+                    "delta_days",
+                    np.nan
+                ),
+
+            "days_to_asof":
+                original_row.get(
+                    "days_to_asof",
+                    np.nan
+                ),
+
+            # ------------------------------------------------
+            # SCORE ORIGINAL
+            # ------------------------------------------------
+
+            "base_logit":
+                base_logit,
+
+            "base_prob":
+                base_prob,
+
+            # ------------------------------------------------
+            # SCORE SIN TRANSACCIÓN
+            # ------------------------------------------------
+
+            "without_txn_logit":
+                cf_logit,
+
+            "without_txn_prob":
+                cf_prob,
+
+            # ------------------------------------------------
+            # CONTRIBUCIÓN
+            # ------------------------------------------------
+
+            "delta_logit":
+                delta_logit,
+
+            "delta_prob":
+                delta_prob,
+
+            "effect": (
+                "sube_riesgo"
+                if delta_logit > 0
+                else
+                "baja_riesgo"
+                if delta_logit < 0
+                else
+                "neutral"
+            )
+        })
+
+    df = pd.DataFrame(rows)
+
+    if len(df) == 0:
+        return df
+
+    df[
+        "abs_delta_logit"
+    ] = (
+        df[
+            "delta_logit"
+        ]
+        .abs()
+    )
+
+    total_importance = (
+        df[
+            "abs_delta_logit"
+        ]
+        .sum()
+    )
+
+    if total_importance > 0:
+
+        df[
+            "relative_importance"
+        ] = (
+            df[
+                "abs_delta_logit"
+            ]
+            /
+            total_importance
+        )
+
+    else:
+
+        df[
+            "relative_importance"
+        ] = 0.0
+
+    return df
+
+
+# ============================================================
+# 7. PLOT SECUENCIAL
+# ============================================================
+
+def plot_sequential_contribution(
+    df_exp,
+    sample_idx,
+    out_path=None,
+    annotate_top_n=5
+):
+    """
+    Similar a tu gráfica:
+
+        positivo = transacción que empuja riesgo
+        negativo = transacción que reduce riesgo
+    """
+
+    if df_exp is None or len(df_exp) == 0:
+
+        print(
+            "No hay transacciones para graficar."
+        )
+
+        return
+
+    plot_df = (
+        df_exp
+        .sort_values(
+            "txn_order"
+        )
+        .copy()
+    )
+
+    x = (
+        plot_df[
+            "txn_order"
+        ]
+        .to_numpy()
+    )
+
+    y = (
+        plot_df[
+            "delta_logit"
+        ]
+        .to_numpy()
+    )
+
+    plt.figure(
+        figsize=(16, 7)
+    )
+
+    plt.plot(
+        x,
+        y,
+        marker="o",
+        markersize=3.5,
+        linewidth=1.3
+    )
+
+    plt.axhline(
+        y=0,
+        linestyle="--",
+        linewidth=1
+    )
+
+    # --------------------------------------------------------
+    # POSITIVOS
+    # --------------------------------------------------------
+
+    plt.fill_between(
+        x,
+        0,
+        y,
+        where=(y >= 0),
+        interpolate=True,
+        alpha=0.45
+    )
+
+    # --------------------------------------------------------
+    # NEGATIVOS
+    # --------------------------------------------------------
+
+    plt.fill_between(
+        x,
+        0,
+        y,
+        where=(y < 0),
+        interpolate=True,
+        alpha=0.45
+    )
+
+    plt.xlabel(
+        "Orden de transacción"
+    )
+
+    plt.ylabel(
+        "Contribución secuencial al riesgo (Δ logit)"
+    )
+
+    plt.title(
+        f"Contribución secuencial al riesgo | "
+        f"sample={sample_idx}\n"
+        f"Score original = "
+        f"{plot_df['base_prob'].iloc[0]:.4f}"
+    )
+
+    plt.grid(
+        alpha=0.20
+    )
+
+    # ========================================================
+    # ANOTACIONES TOP
+    # ========================================================
+
+    if annotate_top_n is not None:
+
+        top = (
+            plot_df
+            .nlargest(
+                annotate_top_n,
+                "abs_delta_logit"
+            )
+        )
+
+        for _, r in top.iterrows():
+
+            try:
+
+                amount_txt = (
+                    f"${float(r['auth_amt']):,.0f}"
+                )
+
+            except Exception:
+
+                amount_txt = ""
+
+            merchant_txt = (
+                str(
+                    r.get(
+                        "merchant",
+                        ""
+                    )
+                )[:20]
+            )
+
+            label = (
+                f"{r['delta_logit']:+.3f}\n"
+                f"{merchant_txt}\n"
+                f"{amount_txt}"
+            )
+
+            plt.annotate(
+
+                label,
+
+                xy=(
+                    r["txn_order"],
+                    r["delta_logit"]
+                ),
+
+                xytext=(
+                    0,
+                    12
+                ),
+
+                textcoords=
+                    "offset points",
+
+                ha="center",
+
+                fontsize=8
+            )
+
+    plt.tight_layout()
+
+    if out_path is not None:
+
+        plt.savefig(
+            out_path,
+            dpi=160,
+            bbox_inches="tight"
+        )
+
+    plt.show()
+
+
+# ============================================================
+# 8. TRAYECTORIA DE RIESGO
+# ============================================================
+
+def explain_risk_trajectory(
+    model,
+    ds,
+    sample_idx,
+    device,
+    min_transactions=1
+):
+    """
+    Calcula:
+
+        P(Y=1 | x1)
+        P(Y=1 | x1,x2)
+        ...
+        P(Y=1 | x1,...,xT)
+
+    Muy útil para GRU:
+    permite ver CUÁNDO empieza a considerar
+    riesgoso al cliente.
+    """
+
+    _, original_batch = (
+        get_customer_batch(
+            ds,
+            sample_idx,
+            device
+        )
+    )
+
+    original_length = int(
+        original_batch[
+            "length"
+        ][0]
+        .item()
+    )
+
+    rows = []
+
+    previous_logit = None
+    previous_prob = None
+
+    for k in range(
+        min_transactions,
+        original_length + 1
+    ):
+
+        prefix_batch = {
+
+            name:
+                tensor.clone()
+
+            for name, tensor
+            in original_batch.items()
+        }
+
+        # ----------------------------------------------------
+        # pack_padded_sequence solamente procesará
+        # las primeras k transacciones.
+        # ----------------------------------------------------
+
+        prefix_batch[
+            "length"
+        ][0] = k
+
+        logit, prob = (
+            score_single_model(
+                model,
+                prefix_batch,
+                device
+            )
+        )
+
+        if previous_logit is None:
+
+            delta_arrival_logit = np.nan
+            delta_arrival_prob = np.nan
+
+        else:
+
+            delta_arrival_logit = (
+                logit
+                -
+                previous_logit
+            )
+
+            delta_arrival_prob = (
+                prob
+                -
+                previous_prob
+            )
+
+        rows.append({
+
+            "sample_idx":
+                sample_idx,
+
+            "txn_order":
+                k - 1,
+
+            "n_transactions":
+                k,
+
+            "logit":
+                logit,
+
+            "prob":
+                prob,
+
+            "delta_arrival_logit":
+                delta_arrival_logit,
+
+            "delta_arrival_prob":
+                delta_arrival_prob
+        })
+
+        previous_logit = logit
+        previous_prob = prob
+
+    return pd.DataFrame(
+        rows
+    )
+
+
+# ============================================================
+# 9. PLOT TRAYECTORIA
+# ============================================================
+
+def plot_risk_trajectory(
+    df_trajectory,
+    sample_idx,
+    out_path=None
+):
+
+    if (
+        df_trajectory is None
+        or
+        len(df_trajectory) == 0
+    ):
+
+        return
+
+    plt.figure(
+        figsize=(15, 6)
+    )
+
+    plt.plot(
+
+        df_trajectory[
+            "txn_order"
+        ],
+
+        df_trajectory[
+            "prob"
+        ],
+
+        marker="o",
+
+        markersize=4,
+
+        linewidth=1.5
+    )
+
+    plt.xlabel(
+        "Orden de transacción"
+    )
+
+    plt.ylabel(
+        "Probabilidad de mora"
+    )
+
+    plt.title(
+        f"Evolución acumulada del riesgo | "
+        f"sample={sample_idx}"
+    )
+
+    plt.grid(
+        alpha=0.25
+    )
+
+    plt.tight_layout()
+
+    if out_path is not None:
+
+        plt.savefig(
+            out_path,
+            dpi=160,
+            bbox_inches="tight"
+        )
+
+    plt.show()
+
+
+# ============================================================
+# 10. DELTA DE LLEGADA
+# ============================================================
+
+def plot_arrival_contribution(
+    df_trajectory,
+    sample_idx,
+    out_path=None,
+    annotate_top_n=5
+):
+    """
+    Otra forma de verlo:
+
+    cuánto cambió el logit justo cuando
+    apareció cada nueva transacción.
+    """
+
+    plot_df = (
+        df_trajectory
+        .dropna(
+            subset=[
+                "delta_arrival_logit"
+            ]
+        )
+        .copy()
+    )
+
+    if len(plot_df) == 0:
+        return
+
+    x = (
+        plot_df[
+            "txn_order"
+        ]
+        .to_numpy()
+    )
+
+    y = (
+        plot_df[
+            "delta_arrival_logit"
+        ]
+        .to_numpy()
+    )
+
+    plt.figure(
+        figsize=(16, 6)
+    )
+
+    plt.plot(
+        x,
+        y,
+        marker="o",
+        markersize=3
+    )
+
+    plt.axhline(
+        0,
+        linestyle="--"
+    )
+
+    plt.fill_between(
+        x,
+        0,
+        y,
+        where=(y >= 0),
+        interpolate=True,
+        alpha=0.45
+    )
+
+    plt.fill_between(
+        x,
+        0,
+        y,
+        where=(y < 0),
+        interpolate=True,
+        alpha=0.45
+    )
+
+    plt.xlabel(
+        "Orden de transacción"
+    )
+
+    plt.ylabel(
+        "Cambio al llegar transacción (Δ logit)"
+    )
+
+    plt.title(
+        f"Impacto incremental de cada transacción | "
+        f"sample={sample_idx}"
+    )
+
+    plt.grid(
+        alpha=0.20
+    )
+
+    if annotate_top_n:
+
+        plot_df[
+            "abs_delta"
+        ] = (
+            plot_df[
+                "delta_arrival_logit"
+            ]
+            .abs()
+        )
+
+        top = (
+            plot_df
+            .nlargest(
+                annotate_top_n,
+                "abs_delta"
+            )
+        )
+
+        for _, r in top.iterrows():
+
+            plt.annotate(
+
+                f"{r['delta_arrival_logit']:+.3f}",
+
+                xy=(
+                    r["txn_order"],
+                    r["delta_arrival_logit"]
+                ),
+
+                xytext=(0, 8),
+
+                textcoords="offset points",
+
+                ha="center"
+            )
+
+    plt.tight_layout()
+
+    if out_path is not None:
+
+        plt.savefig(
+            out_path,
+            dpi=160,
+            bbox_inches="tight"
+        )
+
+    plt.show()
+
+
+# ============================================================
+# 11. REFERENCIA DE VARIABLES ESTÁTICAS
+# ============================================================
+
+def calculate_static_reference(
+    X_static_train
+):
+    """
+    Como tu pipeline NO utiliza StandardScaler,
+    NO debemos utilizar 0 como "cliente promedio".
+
+    Usamos mediana de TRAIN.
+    """
+
+    return np.nanmedian(
+        X_static_train,
+        axis=0
+    )
+
+
+# ============================================================
+# 12. EXPLICABILIDAD ESTÁTICA
+# ============================================================
+
+def explain_static_features(
+    model,
+    ds,
+    sample_idx,
+    static_features,
+    static_reference,
+    device
+):
+    """
+    Neutraliza una variable estática a la vez
+    utilizando la mediana de TRAIN.
+    """
+
+    _, original_batch = (
+        get_customer_batch(
+            ds,
+            sample_idx,
+            device
+        )
+    )
+
+    base_logit, base_prob = (
+        score_single_model(
+            model,
+            original_batch,
+            device
+        )
+    )
+
+    n_static = (
+        original_batch[
+            "x_static"
+        ]
+        .shape[1]
+    )
+
+    if (
+        n_static
+        !=
+        len(static_features)
+    ):
+
+        raise ValueError(
+
+            f"x_static tiene {n_static} variables "
+            f"pero static_features tiene "
+            f"{len(static_features)}."
+        )
+
+    rows = []
+
+    for j, feature in enumerate(
+        static_features
+    ):
+
+        cf_batch = {
+
+            k:
+                v.clone()
+
+            for k, v
+            in original_batch.items()
+        }
+
+        original_value = float(
+            original_batch[
+                "x_static"
+            ][0, j]
+            .detach()
+            .cpu()
+        )
+
+        reference_value = float(
+            static_reference[j]
+        )
+
+        # ----------------------------------------------------
+        # NEUTRALIZAR UNA SOLA VARIABLE
+        # ----------------------------------------------------
+
+        cf_batch[
+            "x_static"
+        ][0, j] = (
+            reference_value
+        )
+
+        cf_logit, cf_prob = (
+            score_single_model(
+                model,
+                cf_batch,
+                device
+            )
+        )
+
+        delta_logit = (
+            base_logit
+            -
+            cf_logit
+        )
+
+        delta_prob = (
+            base_prob
+            -
+            cf_prob
+        )
+
+        rows.append({
+
+            "sample_idx":
+                sample_idx,
+
+            "feature":
+                feature,
+
+            "original_value":
+                original_value,
+
+            "reference_value":
+                reference_value,
+
+            "base_logit":
+                base_logit,
+
+            "base_prob":
+                base_prob,
+
+            "neutral_logit":
+                cf_logit,
+
+            "neutral_prob":
+                cf_prob,
+
+            "delta_logit":
+                delta_logit,
+
+            "delta_prob":
+                delta_prob,
+
+            "effect": (
+                "sube_riesgo"
+                if delta_logit > 0
+                else
+                "baja_riesgo"
+                if delta_logit < 0
+                else
+                "neutral"
+            )
+        })
+
+    df = pd.DataFrame(
+        rows
+    )
+
+    df[
+        "abs_delta_logit"
+    ] = (
+        df[
+            "delta_logit"
+        ]
+        .abs()
+    )
+
+    total = (
+        df[
+            "abs_delta_logit"
+        ]
+        .sum()
+    )
+
+    if total > 0:
+
+        df[
+            "relative_importance"
+        ] = (
+            df[
+                "abs_delta_logit"
+            ]
+            /
+            total
+        )
+
+    else:
+
+        df[
+            "relative_importance"
+        ] = 0
+
+    return (
+        df
+        .sort_values(
+            "abs_delta_logit",
+            ascending=False
+        )
+        .reset_index(
+            drop=True
+        )
+    )
+
+
+# ============================================================
+# 13. PLOT ESTÁTICAS
+# ============================================================
+
+def plot_static_contribution(
+    df_static,
+    sample_idx,
+    out_path=None,
+    top_n=20
+):
+
+    if (
+        df_static is None
+        or
+        len(df_static) == 0
+    ):
+        return
+
+    plot_df = (
+        df_static
+        .nlargest(
+            min(
+                top_n,
+                len(df_static)
+            ),
+            "abs_delta_logit"
+        )
+        .sort_values(
+            "delta_logit"
+        )
+        .copy()
+    )
+
+    plt.figure(
+        figsize=(
+            12,
+            max(
+                5,
+                0.55 * len(plot_df)
+            )
+        )
+    )
+
+    plt.barh(
+        plot_df[
+            "feature"
+        ],
+        plot_df[
+            "delta_logit"
+        ]
+    )
+
+    plt.axvline(
+        0,
+        linestyle="--"
+    )
+
+    plt.xlabel(
+        "Contribución local al riesgo (Δ logit)"
+    )
+
+    plt.title(
+        f"Variables estáticas que explican el score | "
+        f"sample={sample_idx}\n"
+        f"Score original = "
+        f"{df_static['base_prob'].iloc[0]:.4f}"
+    )
+
+    plt.grid(
+        axis="x",
+        alpha=0.20
+    )
+
+    plt.tight_layout()
+
+    if out_path is not None:
+
+        plt.savefig(
+            out_path,
+            dpi=160,
+            bbox_inches="tight"
+        )
+
+    plt.show()
+
+
+# ============================================================
+# 14. CRUZAR TRAYECTORIA CON TRANSACCIONES
+# ============================================================
+
+def merge_trajectory_with_transactions(
+    df_trajectory,
+    df_transactions
+):
+    """
+    Añade merchant, giro, monto, fecha, etc.
+    a la trayectoria.
+
+    Así podemos identificar qué movimiento provocó
+    cada salto de riesgo.
+    """
+
+    txn_cols = [
+
+        "txn_order",
+        "txn_date",
+        "auth_amt",
+        "merchant",
+        "giro",
+        "city"
+    ]
+
+    txn_cols = [
+        c for c in txn_cols
+        if c in df_transactions.columns
+    ]
+
+    return (
+        df_trajectory
+        .merge(
+            df_transactions[
+                txn_cols
+            ],
+            on="txn_order",
+            how="left"
+        )
+    )
+
+
+# ============================================================
+# 15. EXPLICACIÓN COMPLETA
+# ============================================================
+
+def explain_customer_full(
+    model,
+    ds,
+    sample_idx,
+    sample_keys,
+    df_b_model,
+    vocabs,
+    static_features,
+    static_reference,
+    device,
+    max_seq_len=100,
+    out_dir="./EXPLAIN_GRU",
+    annotate_top_n=5,
+    save_csv=True,
+    save_plots=True
+):
+    """
+    FUNCIÓN PRINCIPAL.
+
+    Funciona tanto para GRU como LSTM,
+    siempre que ambas utilicen la misma interfaz.
+    """
+
+    sample_idx = int(
+        sample_idx
+    )
+
+    os.makedirs(
+        out_dir,
+        exist_ok=True
+    )
+
+    print(
+        "=" * 75
+    )
+
+    print(
+        f"EXPLICANDO SAMPLE {sample_idx}"
+    )
+
+    print(
+        "=" * 75
+    )
+
+    # ========================================================
+    # IDENTIDAD DE LA MUESTRA
+    # ========================================================
+
+    account, asof = (
+        sample_keys[
+            sample_idx
+        ]
+    )
+
+    print(
+        "\nNUM_CUENTA:",
+        account
+    )
+
+    print(
+        "BUSINESS_DATE:",
+        asof
+    )
+
+    # ========================================================
+    # 1. TRANSACCIONES
+    # ========================================================
+
+    print(
+        "\nCalculando oclusión secuencial..."
+    )
+
+    df_transactions = (
+        explain_transactions_occlusion(
+
+            model=model,
+
+            ds=ds,
+
+            sample_idx=
+                sample_idx,
+
+            sample_keys=
+                sample_keys,
+
+            df_b_model=
+                df_b_model,
+
+            vocabs=
+                vocabs,
+
+            device=
+                device,
+
+            seq_num_cols=
+                SEQ_NUM_COLS_EXPLAIN,
+
+            cat_seq_cols=
+                CAT_SEQ_COLS_EXPLAIN,
+
+            max_seq_len=
+                max_seq_len
+        )
+    )
+
+    # ========================================================
+    # 2. TRAYECTORIA
+    # ========================================================
+
+    print(
+        "Calculando trayectoria secuencial..."
+    )
+
+    df_trajectory = (
+        explain_risk_trajectory(
+
+            model=model,
+
+            ds=ds,
+
+            sample_idx=
+                sample_idx,
+
+            device=
+                device
+        )
+    )
+
+    # Añadir información transaccional
+    df_trajectory_detail = (
+        merge_trajectory_with_transactions(
+            df_trajectory,
+            df_transactions
+        )
+    )
+
+    # ========================================================
+    # 3. ESTÁTICAS
+    # ========================================================
+
+    print(
+        "Calculando contribución estática..."
+    )
+
+    df_static = (
+        explain_static_features(
+
+            model=model,
+
+            ds=ds,
+
+            sample_idx=
+                sample_idx,
+
+            static_features=
+                static_features,
+
+            static_reference=
+                static_reference,
+
+            device=
+                device
+        )
+    )
+
+    # ========================================================
+    # GUARDAR CSV
+    # ========================================================
+
+    if save_csv:
+
+        df_transactions.to_csv(
+
+            os.path.join(
+                out_dir,
+                f"transactions_{sample_idx}.csv"
+            ),
+
+            index=False,
+
+            encoding="utf-8-sig"
+        )
+
+        df_trajectory_detail.to_csv(
+
+            os.path.join(
+                out_dir,
+                f"trajectory_{sample_idx}.csv"
+            ),
+
+            index=False,
+
+            encoding="utf-8-sig"
+        )
+
+        df_static.to_csv(
+
+            os.path.join(
+                out_dir,
+                f"static_{sample_idx}.csv"
+            ),
+
+            index=False,
+
+            encoding="utf-8-sig"
+        )
+
+    # ========================================================
+    # PLOTS
+    # ========================================================
+
+    if save_plots:
+
+        # ----------------------------------------------------
+        # OCLUSIÓN TRANSACCIONAL
+        # ----------------------------------------------------
+
+        plot_sequential_contribution(
+
+            df_exp=
+                df_transactions,
+
+            sample_idx=
+                sample_idx,
+
+            annotate_top_n=
+                annotate_top_n,
+
+            out_path=
+                os.path.join(
+                    out_dir,
+                    f"sequential_occlusion_{sample_idx}.png"
+                )
+        )
+
+        # ----------------------------------------------------
+        # PROBABILIDAD ACUMULADA
+        # ----------------------------------------------------
+
+        plot_risk_trajectory(
+
+            df_trajectory=
+                df_trajectory,
+
+            sample_idx=
+                sample_idx,
+
+            out_path=
+                os.path.join(
+                    out_dir,
+                    f"risk_trajectory_{sample_idx}.png"
+                )
+        )
+
+        # ----------------------------------------------------
+        # EFECTO DE LLEGADA
+        # ----------------------------------------------------
+
+        plot_arrival_contribution(
+
+            df_trajectory=
+                df_trajectory,
+
+            sample_idx=
+                sample_idx,
+
+            annotate_top_n=
+                annotate_top_n,
+
+            out_path=
+                os.path.join(
+                    out_dir,
+                    f"arrival_effect_{sample_idx}.png"
+                )
+        )
+
+        # ----------------------------------------------------
+        # ESTÁTICAS
+        # ----------------------------------------------------
+
+        plot_static_contribution(
+
+            df_static=
+                df_static,
+
+            sample_idx=
+                sample_idx,
+
+            out_path=
+                os.path.join(
+                    out_dir,
+                    f"static_{sample_idx}.png"
+                )
+        )
+
+    # ========================================================
+    # RESUMEN
+    # ========================================================
+
+    print(
+        "\n"
+        "=" * 75
+    )
+
+    print(
+        "RESUMEN"
+    )
+
+    print(
+        "=" * 75
+    )
+
+    if len(df_transactions) > 0:
+
+        print(
+            "\nScore original:"
+        )
+
+        print(
+            f"{df_transactions['base_prob'].iloc[0]:.6f}"
+        )
+
+        print(
+            "\nTOP 10 TRANSACCIONES QUE SUBEN RIESGO:"
+        )
+
+        display_cols = [
+
+            "txn_order",
+            "txn_date",
+            "merchant",
+            "giro",
+            "auth_amt",
+            "delta_logit",
+            "delta_prob",
+            "relative_importance"
+        ]
+
+        display_cols = [
+            c
+            for c in display_cols
+            if c in df_transactions.columns
+        ]
+
+        print(
+
+            df_transactions
+            .sort_values(
+                "delta_logit",
+                ascending=False
+            )
+            .head(10)
+            [display_cols]
+            .to_string(
+                index=False
+            )
+        )
+
+        print(
+            "\nTOP 10 TRANSACCIONES QUE BAJAN RIESGO:"
+        )
+
+        print(
+
+            df_transactions
+            .sort_values(
+                "delta_logit",
+                ascending=True
+            )
+            .head(10)
+            [display_cols]
+            .to_string(
+                index=False
+            )
+        )
+
+    # ========================================================
+    # MAYORES SALTOS DE LA GRU
+    # ========================================================
+
+    if len(df_trajectory_detail) > 1:
+
+        print(
+            "\nTOP CAMBIOS DE RIESGO CUANDO LLEGA UNA TRANSACCIÓN:"
+        )
+
+        temp = (
+            df_trajectory_detail
+            .dropna(
+                subset=[
+                    "delta_arrival_logit"
+                ]
+            )
+            .copy()
+        )
+
+        temp[
+            "abs_arrival"
+        ] = (
+            temp[
+                "delta_arrival_logit"
+            ]
+            .abs()
+        )
+
+        arrival_cols = [
+
+            "txn_order",
+            "txn_date",
+            "merchant",
+            "giro",
+            "auth_amt",
+            "prob",
+            "delta_arrival_logit",
+            "delta_arrival_prob"
+        ]
+
+        arrival_cols = [
+            c
+            for c in arrival_cols
+            if c in temp.columns
+        ]
+
+        print(
+
+            temp
+            .sort_values(
+                "abs_arrival",
+                ascending=False
+            )
+            .head(10)
+            [arrival_cols]
+            .to_string(
+                index=False
+            )
+        )
+
+    # ========================================================
+    # ESTÁTICAS
+    # ========================================================
+
+    print(
+        "\nVARIABLES ESTÁTICAS:"
+    )
+
+    static_cols_display = [
+
+        "feature",
+        "original_value",
+        "reference_value",
+        "delta_logit",
+        "delta_prob",
+        "effect"
+    ]
+
+    print(
+
+        df_static[
+            static_cols_display
+        ]
+        .to_string(
+            index=False
+        )
+    )
+
+    return {
+
+        "transactions":
+            df_transactions,
+
+        "trajectory":
+            df_trajectory_detail,
+
+        "static":
+            df_static
+    }
+
+
+# ============================================================
+# 16. EJEMPLO DE USO
+# ============================================================
+
+# ------------------------------------------------------------
+# Referencia de estáticas:
+#
+# IMPORTANTE:
+# tu modelo NO usa StandardScaler,
+# por lo que utilizamos mediana de TRAIN.
+# ------------------------------------------------------------
+
+STATIC_REFERENCE = (
+    calculate_static_reference(
+        X_static_train
+    )
+)
+
+print(
+    "\nReferencia estática TRAIN:"
+)
+
+for feature, value in zip(
+    STATIC_FEATURES,
+    STATIC_REFERENCE
+):
+
+    print(
+        feature,
+        "=",
+        value
+    )
+
+
+# ============================================================
+# EXPLICAR UN CLIENTE DEL TEST
+# ============================================================
+
+sample_idx = 14
+
+
+exp = explain_customer_full(
+
+    # ========================================================
+    # AQUÍ PUEDE SER TU GRU
+    # ========================================================
+
+    model=model2,
+    # Cambia model2 por:
+    #
+    # model=model_gru
+    #
+    # y NO cambias ninguna otra función.
+
+    ds=test_dataset,
+
+    sample_idx=
+        sample_idx,
+
+    sample_keys=
+        keys_test,
+
+    df_b_model=
+        df_b_model,
+
+    vocabs=
+        vocabs,
+
+    static_features=
+        STATIC_FEATURES,
+
+    static_reference=
+        STATIC_REFERENCE,
+
+    device=
+        device,
+
+    max_seq_len=
+        CFG.max_seq_len,
+
+    out_dir=
+        "./EXPLAIN_GRU",
+
+    annotate_top_n=
+        5,
+
+    save_csv=
+        True,
+
+    save_plots=
+        True
+)
+
+
+# ============================================================
+# RESULTADOS
+# ============================================================
+
+df_txn = (
+    exp[
+        "transactions"
+    ]
+)
+
+df_trajectory = (
+    exp[
+        "trajectory"
+    ]
+)
+
+df_static = (
+    exp[
+        "static"
+    ]
+)
