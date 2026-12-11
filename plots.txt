@@ -1,0 +1,1756 @@
+# ============================================================
+# DIAGNOSTICO INTEGRAL DE DRIFT / PSI PARA MODELO SECUENCIAL TDC
+# ------------------------------------------------------------
+# Requiere que ya existan en memoria:
+#   model2, device
+#   train_dataset, val_dataset, test_dataset (u oot_dataset)
+#   SEQ_NUM_COLS, CAT_SEQ_COLS, STATIC_FEATURES, vocabs
+#
+# El script diagnostica:
+#   1) PSI del score
+#   2) PSI de variables estáticas
+#   3) PSI de variables numéricas secuenciales
+#   4) PSI de variables categóricas secuenciales
+#   5) tasas UNK / OTHER
+#   6) categorías que más explican drift categórico
+#   7) ablación por variable y por bloque para medir reducción de PSI
+#   8) drift del hidden state de LSTM/GRU
+#   9) auditoría especial de first_use_age_days
+#  10) ablación específica de merchants con mayor drift
+# ============================================================
+
+import numpy as np
+import pandas as pd
+import torch
+import matplotlib.pyplot as plt
+
+from torch.utils.data import DataLoader
+from sklearn.metrics import roc_auc_score, roc_curve
+
+
+# ============================================================
+# 0) CONFIGURACIÓN
+# ============================================================
+
+PSI_BINS = 10
+BATCH_SIZE_DIAG = 512
+EPS = 1e-6
+
+# Referencia de estabilidad: normalmente VALID.
+REF_DATASET = val_dataset
+
+# Si tienes un dataset OOT separado, reemplaza test_dataset por oot_dataset.
+OOT_DATASET = test_dataset
+
+# Opcional: si a_test es realmente tu OOT a nivel de cartera.
+# Si tienes a_oot, reemplázalo aquí.
+REF_FRAME = a_val if "a_val" in globals() else None
+OOT_FRAME = a_test if "a_test" in globals() else None
+
+
+# ============================================================
+# 1) PSI NUMÉRICO CON BINS FIJOS
+# ============================================================
+
+def make_quantile_edges(ref, n_bins=10):
+    ref = np.asarray(ref, dtype=float)
+    ref = ref[np.isfinite(ref)]
+
+    if len(ref) == 0:
+        return None
+
+    edges = np.unique(
+        np.quantile(
+            ref,
+            np.linspace(0.0, 1.0, n_bins + 1)
+        )
+    )
+
+    if len(edges) < 3:
+        return None
+
+    edges = edges.astype(float)
+    edges[0] = -np.inf
+    edges[-1] = np.inf
+
+    return edges
+
+
+def psi_from_edges(ref, oot, edges, eps=EPS):
+    ref = np.asarray(ref, dtype=float)
+    oot = np.asarray(oot, dtype=float)
+
+    ref = ref[np.isfinite(ref)]
+    oot = oot[np.isfinite(oot)]
+
+    if len(ref) == 0 or len(oot) == 0:
+        return np.nan
+
+    if edges is None:
+        return 0.0
+
+    ref_hist, _ = np.histogram(ref, bins=edges)
+    oot_hist, _ = np.histogram(oot, bins=edges)
+
+    ref_pct = ref_hist / max(ref_hist.sum(), 1)
+    oot_pct = oot_hist / max(oot_hist.sum(), 1)
+
+    ref_pct = np.clip(ref_pct, eps, None)
+    oot_pct = np.clip(oot_pct, eps, None)
+
+    return float(
+        np.sum(
+            (oot_pct - ref_pct)
+            * np.log(oot_pct / ref_pct)
+        )
+    )
+
+
+def psi_numeric(ref, oot, n_bins=PSI_BINS):
+    edges = make_quantile_edges(ref, n_bins=n_bins)
+    return psi_from_edges(ref, oot, edges)
+
+
+# ============================================================
+# 2) PSI CATEGÓRICO + DESCOMPOSICIÓN POR CATEGORÍA
+# ============================================================
+
+def categorical_distribution(values, exclude_pad=True):
+    x = np.asarray(values).ravel()
+
+    if exclude_pad:
+        x = x[x != 0]
+
+    if len(x) == 0:
+        return pd.Series(dtype=float)
+
+    return pd.Series(x).value_counts(normalize=True)
+
+
+def psi_categorical(ref, oot, eps=EPS, exclude_pad=True):
+    ref_dist = categorical_distribution(ref, exclude_pad=exclude_pad)
+    oot_dist = categorical_distribution(oot, exclude_pad=exclude_pad)
+
+    cats = ref_dist.index.union(oot_dist.index)
+
+    if len(cats) == 0:
+        return np.nan
+
+    psi = 0.0
+
+    for cat in cats:
+        p_ref = max(float(ref_dist.get(cat, 0.0)), eps)
+        p_oot = max(float(oot_dist.get(cat, 0.0)), eps)
+
+        psi += (p_oot - p_ref) * np.log(p_oot / p_ref)
+
+    return float(psi)
+
+
+def categorical_psi_breakdown(
+    ref_values,
+    oot_values,
+    vocab=None,
+    variable=None,
+    eps=EPS,
+    exclude_pad=True
+):
+    ref_dist = categorical_distribution(
+        ref_values,
+        exclude_pad=exclude_pad
+    )
+
+    oot_dist = categorical_distribution(
+        oot_values,
+        exclude_pad=exclude_pad
+    )
+
+    cats = ref_dist.index.union(oot_dist.index)
+
+    reverse_vocab = None
+    if vocab is not None:
+        reverse_vocab = {
+            idx: token
+            for token, idx in vocab.items()
+        }
+
+    rows = []
+
+    for cat in cats:
+        p_ref_raw = float(ref_dist.get(cat, 0.0))
+        p_oot_raw = float(oot_dist.get(cat, 0.0))
+
+        p_ref = max(p_ref_raw, eps)
+        p_oot = max(p_oot_raw, eps)
+
+        contribution = (
+            (p_oot - p_ref)
+            * np.log(p_oot / p_ref)
+        )
+
+        rows.append({
+            "variable": variable,
+            "category_id": int(cat),
+            "category": (
+                reverse_vocab.get(int(cat), str(cat))
+                if reverse_vocab is not None
+                else str(cat)
+            ),
+            "ref_share": p_ref_raw,
+            "oot_share": p_oot_raw,
+            "delta_share": p_oot_raw - p_ref_raw,
+            "psi_contribution": float(contribution)
+        })
+
+    out = pd.DataFrame(rows)
+
+    if len(out) == 0:
+        return out
+
+    return out.sort_values(
+        "psi_contribution",
+        ascending=False
+    ).reset_index(drop=True)
+
+
+# ============================================================
+# 3) EXTRAER VALORES VÁLIDOS DE SECUENCIAS
+# ============================================================
+
+def valid_seq_numeric_values(dataset, feature_idx):
+    x = dataset.X_num.detach().cpu().numpy()
+    lengths = dataset.lengths.detach().cpu().numpy()
+
+    values = []
+
+    for i, L in enumerate(lengths):
+        L = int(L)
+        if L > 0:
+            values.append(x[i, :L, feature_idx])
+
+    if len(values) == 0:
+        return np.array([], dtype=float)
+
+    return np.concatenate(values)
+
+
+def valid_seq_categorical_values(dataset, variable):
+    x = dataset.X_cat[variable].detach().cpu().numpy()
+    lengths = dataset.lengths.detach().cpu().numpy()
+
+    values = []
+
+    for i, L in enumerate(lengths):
+        L = int(L)
+        if L > 0:
+            values.append(x[i, :L])
+
+    if len(values) == 0:
+        return np.array([], dtype=np.int64)
+
+    return np.concatenate(values)
+
+
+# ============================================================
+# 4) PSI DE TODOS LOS INPUTS
+# ============================================================
+
+def diagnose_input_drift(
+    ref_dataset,
+    oot_dataset,
+    seq_num_cols,
+    cat_seq_cols,
+    static_features
+):
+    rows = []
+
+    # -------------------------
+    # STATIC
+    # -------------------------
+    ref_static = ref_dataset.X_static.detach().cpu().numpy()
+    oot_static = oot_dataset.X_static.detach().cpu().numpy()
+
+    for j, name in enumerate(static_features):
+        ref_x = ref_static[:, j]
+        oot_x = oot_static[:, j]
+
+        rows.append({
+            "block": "STATIC",
+            "variable": name,
+            "input_psi": psi_numeric(ref_x, oot_x),
+            "ref_mean": np.nanmean(ref_x),
+            "oot_mean": np.nanmean(oot_x),
+            "ref_median": np.nanmedian(ref_x),
+            "oot_median": np.nanmedian(oot_x),
+            "ref_zero_rate": np.mean(ref_x == 0),
+            "oot_zero_rate": np.mean(oot_x == 0),
+            "ref_unk_rate": np.nan,
+            "oot_unk_rate": np.nan
+        })
+
+    # -------------------------
+    # SEQ NUM
+    # -------------------------
+    for j, name in enumerate(seq_num_cols):
+        ref_x = valid_seq_numeric_values(ref_dataset, j)
+        oot_x = valid_seq_numeric_values(oot_dataset, j)
+
+        rows.append({
+            "block": "SEQ_NUM",
+            "variable": name,
+            "input_psi": psi_numeric(ref_x, oot_x),
+            "ref_mean": np.nanmean(ref_x) if len(ref_x) else np.nan,
+            "oot_mean": np.nanmean(oot_x) if len(oot_x) else np.nan,
+            "ref_median": np.nanmedian(ref_x) if len(ref_x) else np.nan,
+            "oot_median": np.nanmedian(oot_x) if len(oot_x) else np.nan,
+            "ref_zero_rate": np.mean(ref_x == 0) if len(ref_x) else np.nan,
+            "oot_zero_rate": np.mean(oot_x == 0) if len(oot_x) else np.nan,
+            "ref_unk_rate": np.nan,
+            "oot_unk_rate": np.nan
+        })
+
+    # -------------------------
+    # SEQ CAT
+    # -------------------------
+    for name in cat_seq_cols:
+        ref_x = valid_seq_categorical_values(ref_dataset, name)
+        oot_x = valid_seq_categorical_values(oot_dataset, name)
+
+        rows.append({
+            "block": "SEQ_CAT",
+            "variable": name,
+            "input_psi": psi_categorical(ref_x, oot_x),
+            "ref_mean": np.nan,
+            "oot_mean": np.nan,
+            "ref_median": np.nan,
+            "oot_median": np.nan,
+            "ref_zero_rate": np.nan,
+            "oot_zero_rate": np.nan,
+            "ref_unk_rate": np.mean(ref_x == 1) if len(ref_x) else np.nan,
+            "oot_unk_rate": np.mean(oot_x == 1) if len(oot_x) else np.nan
+        })
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values("input_psi", ascending=False)
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# 5) COBERTURA DE TOKENS ESPECIALES: UNK / OTHER
+# ============================================================
+
+def token_rate(dataset, variable, token_id):
+    x = valid_seq_categorical_values(dataset, variable)
+
+    if len(x) == 0:
+        return np.nan
+
+    return float(np.mean(x == token_id))
+
+
+def special_token_drift(
+    ref_dataset,
+    oot_dataset,
+    vocabs,
+    cat_seq_cols
+):
+    rows = []
+
+    for variable in cat_seq_cols:
+        vocab = vocabs[variable]
+
+        tokens_to_check = {
+            "<UNK>": vocab.get("<UNK>", 1),
+            "OTHER_GIRO": vocab.get("OTHER_GIRO"),
+            "OTHER_MERCHANT": vocab.get("OTHER_MERCHANT"),
+            "OTHER_CITY": vocab.get("OTHER_CITY"),
+            "OTHER_GIRO_CITY": vocab.get("OTHER_GIRO_CITY"),
+            "OTHER_GIRO_AMOUNT_BIN": vocab.get("OTHER_GIRO_AMOUNT_BIN")
+        }
+
+        for token, token_id in tokens_to_check.items():
+            if token_id is None:
+                continue
+
+            ref_rate = token_rate(
+                ref_dataset,
+                variable,
+                token_id
+            )
+
+            oot_rate = token_rate(
+                oot_dataset,
+                variable,
+                token_id
+            )
+
+            rows.append({
+                "variable": variable,
+                "token": token,
+                "token_id": int(token_id),
+                "ref_rate": ref_rate,
+                "oot_rate": oot_rate,
+                "delta_rate": oot_rate - ref_rate
+            })
+
+    if len(rows) == 0:
+        return pd.DataFrame()
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values(
+            "delta_rate",
+            key=lambda s: np.abs(s),
+            ascending=False
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# 6) VALORES NEUTROS APRENDIDOS EN TRAIN
+# ============================================================
+
+def build_neutral_values(
+    train_dataset,
+    seq_num_cols,
+    static_features
+):
+    neutral = {
+        "static": {},
+        "seq_num": {},
+        "seq_cat": {}
+    }
+
+    # Static -> mediana TRAIN
+    x_static = train_dataset.X_static.detach().cpu().numpy()
+
+    for j, name in enumerate(static_features):
+        neutral["static"][name] = float(
+            np.nanmedian(x_static[:, j])
+        )
+
+    # Seq num -> mediana TRAIN usando sólo posiciones válidas
+    for j, name in enumerate(seq_num_cols):
+        values = valid_seq_numeric_values(
+            train_dataset,
+            j
+        )
+
+        neutral["seq_num"][name] = float(
+            np.nanmedian(values)
+            if len(values)
+            else 0.0
+        )
+
+    # Seq cat -> 0 elimina el embedding de esa variable.
+    # No cambia la longitud de la secuencia.
+    for name in CAT_SEQ_COLS:
+        neutral["seq_cat"][name] = 0
+
+    return neutral
+
+
+# ============================================================
+# 7) INTERVENCIONES EN BATCH SIN COPIAR TODO EL DATASET
+# ============================================================
+
+def clone_batch_to_device(batch, device):
+    return {
+        k: v.to(device).clone()
+        for k, v in batch.items()
+    }
+
+
+def apply_intervention_to_batch(
+    batch,
+    intervention,
+    neutral_values,
+    seq_num_cols,
+    static_features
+):
+    if intervention is None:
+        return batch
+
+    # --------------------------------------------------------
+    # STATIC: neutralizar variables concretas
+    # --------------------------------------------------------
+    for variable in intervention.get("static", []):
+        idx = static_features.index(variable)
+        value = neutral_values["static"][variable]
+        batch["x_static"][:, idx] = value
+
+    # --------------------------------------------------------
+    # SEQ NUM: neutralizar posiciones válidas
+    # --------------------------------------------------------
+    lengths = batch["length"]
+    T = batch["x_num"].shape[1]
+
+    time_idx = torch.arange(
+        T,
+        device=batch["x_num"].device
+    ).unsqueeze(0)
+
+    valid_mask = time_idx < lengths.unsqueeze(1)
+
+    for variable in intervention.get("seq_num", []):
+        idx = seq_num_cols.index(variable)
+        value = neutral_values["seq_num"][variable]
+
+        current = batch["x_num"][:, :, idx]
+        current[valid_mask] = value
+        batch["x_num"][:, :, idx] = current
+
+    # --------------------------------------------------------
+    # SEQ CAT: eliminar embedding completo de una variable
+    # --------------------------------------------------------
+    for variable in intervention.get("seq_cat", []):
+        # 0 = PAD embedding, es vector cero por padding_idx=0
+        x = batch[variable]
+        x[valid_mask] = 0
+        batch[variable] = x
+
+    # --------------------------------------------------------
+    # SEQ CAT VALUE:
+    # eliminar solamente una categoría concreta.
+    # Ejemplo merchant_id específico.
+    # --------------------------------------------------------
+    for spec in intervention.get("seq_cat_value", []):
+        variable = spec["variable"]
+        target_id = int(spec["target_id"])
+        replacement_id = int(spec.get("replacement_id", 0))
+
+        x = batch[variable]
+        mask = valid_mask & (x == target_id)
+        x[mask] = replacement_id
+        batch[variable] = x
+
+    return batch
+
+
+# ============================================================
+# 8) SCORE CON/SIN INTERVENCIÓN
+# ============================================================
+
+@torch.no_grad()
+def score_dataset(
+    model,
+    dataset,
+    device,
+    batch_size=BATCH_SIZE_DIAG,
+    intervention=None,
+    neutral_values=None,
+    seq_num_cols=None,
+    static_features=None
+):
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False
+    )
+
+    model.eval()
+    probs = []
+    targets = []
+
+    for raw_batch in loader:
+        batch = clone_batch_to_device(
+            raw_batch,
+            device
+        )
+
+        if intervention is not None:
+            batch = apply_intervention_to_batch(
+                batch=batch,
+                intervention=intervention,
+                neutral_values=neutral_values,
+                seq_num_cols=seq_num_cols,
+                static_features=static_features
+            )
+
+        logits = model(batch)
+        p = torch.sigmoid(logits)
+
+        probs.append(
+            p.detach().cpu().numpy()
+        )
+
+        targets.append(
+            batch["y"].detach().cpu().numpy()
+        )
+
+    return (
+        np.concatenate(probs),
+        np.concatenate(targets)
+    )
+
+
+# ============================================================
+# 9) MÉTRICAS DE PERFORMANCE
+# ============================================================
+
+def ks_statistic_local(y_true, y_score):
+    try:
+        fpr, tpr, _ = roc_curve(y_true, y_score)
+        return float(np.max(tpr - fpr))
+    except Exception:
+        return np.nan
+
+
+def performance_summary(y_true, score):
+    try:
+        auc = roc_auc_score(y_true, score)
+    except Exception:
+        auc = np.nan
+
+    return {
+        "auc": auc,
+        "ks": ks_statistic_local(y_true, score),
+        "bad_rate": float(np.mean(y_true)),
+        "score_mean": float(np.mean(score)),
+        "score_median": float(np.median(score))
+    }
+
+
+# ============================================================
+# 10) ABLACIÓN INDIVIDUAL: QUÉ COMPONENTE REDUCE PSI DEL SCORE
+# ============================================================
+
+def component_psi_attribution(
+    model,
+    train_dataset,
+    ref_dataset,
+    oot_dataset,
+    device,
+    seq_num_cols,
+    cat_seq_cols,
+    static_features,
+    n_bins=PSI_BINS
+):
+    neutral_values = build_neutral_values(
+        train_dataset,
+        seq_num_cols,
+        static_features
+    )
+
+    ref_original, y_ref = score_dataset(
+        model,
+        ref_dataset,
+        device
+    )
+
+    oot_original, y_oot = score_dataset(
+        model,
+        oot_dataset,
+        device
+    )
+
+    # Bins del score FIJOS a partir de REF ORIGINAL.
+    # Esto permite comparar correctamente la caída de PSI.
+    score_edges = make_quantile_edges(
+        ref_original,
+        n_bins=n_bins
+    )
+
+    psi_original = psi_from_edges(
+        ref_original,
+        oot_original,
+        score_edges
+    )
+
+    rows = []
+
+    def evaluate_intervention(block, variable, intervention):
+        ref_mod, _ = score_dataset(
+            model,
+            ref_dataset,
+            device,
+            intervention=intervention,
+            neutral_values=neutral_values,
+            seq_num_cols=seq_num_cols,
+            static_features=static_features
+        )
+
+        oot_mod, _ = score_dataset(
+            model,
+            oot_dataset,
+            device,
+            intervention=intervention,
+            neutral_values=neutral_values,
+            seq_num_cols=seq_num_cols,
+            static_features=static_features
+        )
+
+        psi_new = psi_from_edges(
+            ref_mod,
+            oot_mod,
+            score_edges
+        )
+
+        rows.append({
+            "block": block,
+            "variable": variable,
+            "psi_score_original": psi_original,
+            "psi_score_after_ablation": psi_new,
+            "psi_reduction": psi_original - psi_new,
+            "mean_abs_score_effect_ref": float(
+                np.mean(np.abs(ref_mod - ref_original))
+            ),
+            "mean_abs_score_effect_oot": float(
+                np.mean(np.abs(oot_mod - oot_original))
+            ),
+            "mean_signed_score_effect_ref": float(
+                np.mean(ref_mod - ref_original)
+            ),
+            "mean_signed_score_effect_oot": float(
+                np.mean(oot_mod - oot_original)
+            )
+        })
+
+    # STATIC
+    for variable in static_features:
+        evaluate_intervention(
+            "STATIC",
+            variable,
+            {"static": [variable]}
+        )
+
+    # SEQ NUM
+    for variable in seq_num_cols:
+        evaluate_intervention(
+            "SEQ_NUM",
+            variable,
+            {"seq_num": [variable]}
+        )
+
+    # SEQ CAT
+    for variable in cat_seq_cols:
+        evaluate_intervention(
+            "SEQ_CAT",
+            variable,
+            {"seq_cat": [variable]}
+        )
+
+    out = (
+        pd.DataFrame(rows)
+        .sort_values(
+            "psi_reduction",
+            ascending=False
+        )
+        .reset_index(drop=True)
+    )
+
+    baseline = {
+        "psi_score": psi_original,
+        "ref_performance": performance_summary(
+            y_ref,
+            ref_original
+        ),
+        "oot_performance": performance_summary(
+            y_oot,
+            oot_original
+        ),
+        "score_edges": score_edges,
+        "ref_score": ref_original,
+        "oot_score": oot_original,
+        "neutral_values": neutral_values
+    }
+
+    return out, baseline
+
+
+# ============================================================
+# 11) ABLACIÓN POR BLOQUES
+# ============================================================
+
+def block_psi_attribution(
+    model,
+    ref_dataset,
+    oot_dataset,
+    device,
+    neutral_values,
+    score_edges,
+    ref_score_original,
+    oot_score_original,
+    seq_num_cols,
+    cat_seq_cols,
+    static_features
+):
+    psi_original = psi_from_edges(
+        ref_score_original,
+        oot_score_original,
+        score_edges
+    )
+
+    blocks = {
+        "ALL_STATIC": {
+            "static": list(static_features)
+        },
+
+        "ALL_SEQ_NUM": {
+            "seq_num": list(seq_num_cols)
+        },
+
+        "ALL_SEQ_CAT": {
+            "seq_cat": list(cat_seq_cols)
+        },
+
+        "COMMERCIAL_BLOCK": {
+            "seq_cat": [
+                x
+                for x in [
+                    "merchant_r",
+                    "giro_r",
+                    "city_r",
+                    "giro_city_r",
+                    "giro_amount_bin_r"
+                ]
+                if x in cat_seq_cols
+            ]
+        },
+
+        "MERCHANT_ONLY": {
+            "seq_cat": [
+                x
+                for x in ["merchant_r"]
+                if x in cat_seq_cols
+            ]
+        },
+
+        "GIRO_AMOUNT_BLOCK": {
+            "seq_cat": [
+                x
+                for x in [
+                    "giro_r",
+                    "giro_amount_bin_r"
+                ]
+                if x in cat_seq_cols
+            ]
+        },
+
+        "TIME_BLOCK": {
+            "seq_num": [
+                x
+                for x in [
+                    "delta_days",
+                    "day_of_week",
+                    "is_weekend",
+                    "days_to_asof"
+                ]
+                if x in seq_num_cols
+            ]
+        },
+
+        "AMOUNT_BLOCK": {
+            "seq_num": [
+                x
+                for x in ["amount_log"]
+                if x in seq_num_cols
+            ],
+            "seq_cat": [
+                x
+                for x in ["giro_amount_bin_r"]
+                if x in cat_seq_cols
+            ]
+        }
+    }
+
+    rows = []
+
+    for block_name, intervention in blocks.items():
+        ref_mod, _ = score_dataset(
+            model,
+            ref_dataset,
+            device,
+            intervention=intervention,
+            neutral_values=neutral_values,
+            seq_num_cols=seq_num_cols,
+            static_features=static_features
+        )
+
+        oot_mod, _ = score_dataset(
+            model,
+            oot_dataset,
+            device,
+            intervention=intervention,
+            neutral_values=neutral_values,
+            seq_num_cols=seq_num_cols,
+            static_features=static_features
+        )
+
+        psi_new = psi_from_edges(
+            ref_mod,
+            oot_mod,
+            score_edges
+        )
+
+        rows.append({
+            "block": block_name,
+            "psi_score_original": psi_original,
+            "psi_score_after_ablation": psi_new,
+            "psi_reduction": psi_original - psi_new,
+            "mean_abs_score_effect_ref": float(
+                np.mean(np.abs(ref_mod - ref_score_original))
+            ),
+            "mean_abs_score_effect_oot": float(
+                np.mean(np.abs(oot_mod - oot_score_original))
+            )
+        })
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values(
+            "psi_reduction",
+            ascending=False
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# 12) HIDDEN STATE DRIFT (LSTM O GRU)
+# ============================================================
+
+@torch.no_grad()
+def extract_hidden_state(
+    model,
+    dataset,
+    device,
+    batch_size=BATCH_SIZE_DIAG
+):
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False
+    )
+
+    model.eval()
+    all_h = []
+
+    recurrent_name = None
+
+    if hasattr(model, "lstm"):
+        recurrent_name = "lstm"
+    elif hasattr(model, "gru"):
+        recurrent_name = "gru"
+    else:
+        raise AttributeError(
+            "El modelo no tiene atributo .lstm ni .gru"
+        )
+
+    recurrent = getattr(model, recurrent_name)
+
+    for raw_batch in loader:
+        batch = {
+            k: v.to(device)
+            for k, v in raw_batch.items()
+        }
+
+        x_num = batch["x_num"]
+        lengths = batch["length"].cpu()
+
+        emb_list = []
+
+        for name in model.embeddings.keys():
+            emb_list.append(
+                model.embeddings[name](
+                    batch[name]
+                )
+            )
+
+        x = torch.cat(
+            [x_num] + emb_list,
+            dim=-1
+        )
+
+        packed = torch.nn.utils.rnn.pack_padded_sequence(
+            x,
+            lengths,
+            batch_first=True,
+            enforce_sorted=False
+        )
+
+        if recurrent_name == "lstm":
+            _, (h_n, _) = recurrent(packed)
+        else:
+            _, h_n = recurrent(packed)
+
+        h = h_n[-1]
+        all_h.append(
+            h.detach().cpu().numpy()
+        )
+
+    return np.vstack(all_h)
+
+
+def hidden_state_drift(
+    model,
+    ref_dataset,
+    oot_dataset,
+    device,
+    n_bins=PSI_BINS
+):
+    h_ref = extract_hidden_state(
+        model,
+        ref_dataset,
+        device
+    )
+
+    h_oot = extract_hidden_state(
+        model,
+        oot_dataset,
+        device
+    )
+
+    rows = []
+
+    for j in range(h_ref.shape[1]):
+        psi = psi_numeric(
+            h_ref[:, j],
+            h_oot[:, j],
+            n_bins=n_bins
+        )
+
+        rows.append({
+            "hidden_unit": j,
+            "psi": psi,
+            "ref_mean": np.mean(h_ref[:, j]),
+            "oot_mean": np.mean(h_oot[:, j])
+        })
+
+    table = (
+        pd.DataFrame(rows)
+        .sort_values("psi", ascending=False)
+        .reset_index(drop=True)
+    )
+
+    summary = {
+        "hidden_dim": int(h_ref.shape[1]),
+        "median_psi": float(np.nanmedian(table["psi"])),
+        "mean_psi": float(np.nanmean(table["psi"])),
+        "max_psi": float(np.nanmax(table["psi"])),
+        "n_gt_0_10": int(np.sum(table["psi"] > 0.10)),
+        "n_gt_0_25": int(np.sum(table["psi"] > 0.25))
+    }
+
+    return table, summary
+
+
+# ============================================================
+# 13) AUDITORÍA ESPECIAL FIRST_USE
+# ============================================================
+
+def summarize_first_use_frame(df, label):
+    if df is None:
+        return None
+
+    required = {
+        "business_date",
+        "first_use_dt"
+    }
+
+    if not required.issubset(df.columns):
+        return None
+
+    x = df.copy()
+
+    business_date = pd.to_datetime(
+        x["business_date"],
+        errors="coerce"
+    )
+
+    first_use_dt = pd.to_datetime(
+        x["first_use_dt"],
+        errors="coerce"
+    )
+
+    age = (
+        business_date - first_use_dt
+    ).dt.days
+
+    valid_age = age[
+        age.notna() & (age >= 0)
+    ]
+
+    return {
+        "sample": label,
+        "n": len(x),
+        "first_use_missing_rate": float(
+            first_use_dt.isna().mean()
+        ),
+        "true_same_day_rate_total": float(
+            (age == 0).mean()
+        ),
+        "valid_age_median": float(
+            valid_age.median()
+            if len(valid_age)
+            else np.nan
+        ),
+        "valid_age_mean": float(
+            valid_age.mean()
+            if len(valid_age)
+            else np.nan
+        ),
+        "pct_age_le_7": float(
+            (valid_age <= 7).mean()
+            if len(valid_age)
+            else np.nan
+        ),
+        "pct_age_le_30": float(
+            (valid_age <= 30).mean()
+            if len(valid_age)
+            else np.nan
+        ),
+        "pct_age_gt_365": float(
+            (valid_age > 365).mean()
+            if len(valid_age)
+            else np.nan
+        )
+    }
+
+
+def first_use_audit(
+    ref_dataset,
+    oot_dataset,
+    static_features,
+    ref_frame=None,
+    oot_frame=None
+):
+    rows = []
+
+    # Dataset modelado: aquí missing y verdadero 0 pueden estar mezclados.
+    if "first_use_age_days" in static_features:
+        idx = static_features.index(
+            "first_use_age_days"
+        )
+
+        ref_x = (
+            ref_dataset.X_static[:, idx]
+            .detach().cpu().numpy()
+        )
+
+        oot_x = (
+            oot_dataset.X_static[:, idx]
+            .detach().cpu().numpy()
+        )
+
+        rows.append({
+            "source": "MODEL_DATASET",
+            "metric": "PSI first_use_age_days",
+            "REF": psi_numeric(ref_x, oot_x),
+            "OOT": np.nan
+        })
+
+        rows.append({
+            "source": "MODEL_DATASET",
+            "metric": "zero_rate",
+            "REF": float(np.mean(ref_x == 0)),
+            "OOT": float(np.mean(oot_x == 0))
+        })
+
+        rows.append({
+            "source": "MODEL_DATASET",
+            "metric": "median",
+            "REF": float(np.median(ref_x)),
+            "OOT": float(np.median(oot_x))
+        })
+
+        rows.append({
+            "source": "MODEL_DATASET",
+            "metric": "mean",
+            "REF": float(np.mean(ref_x)),
+            "OOT": float(np.mean(oot_x))
+        })
+
+    # Base original: permite separar missing real vs first use hoy.
+    ref_raw = summarize_first_use_frame(
+        ref_frame,
+        "REF"
+    )
+
+    oot_raw = summarize_first_use_frame(
+        oot_frame,
+        "OOT"
+    )
+
+    raw_table = None
+
+    if ref_raw is not None and oot_raw is not None:
+        raw_table = pd.DataFrame(
+            [ref_raw, oot_raw]
+        )
+
+    return pd.DataFrame(rows), raw_table
+
+
+# ============================================================
+# 14) TOP DRIFT DE CADA VARIABLE CATEGÓRICA
+# ============================================================
+
+def all_categorical_breakdowns(
+    ref_dataset,
+    oot_dataset,
+    cat_seq_cols,
+    vocabs,
+    top_n_per_variable=30
+):
+    outputs = {}
+
+    for variable in cat_seq_cols:
+        ref_x = valid_seq_categorical_values(
+            ref_dataset,
+            variable
+        )
+
+        oot_x = valid_seq_categorical_values(
+            oot_dataset,
+            variable
+        )
+
+        table = categorical_psi_breakdown(
+            ref_values=ref_x,
+            oot_values=oot_x,
+            vocab=vocabs.get(variable),
+            variable=variable
+        )
+
+        outputs[variable] = table.head(
+            top_n_per_variable
+        )
+
+    return outputs
+
+
+# ============================================================
+# 15) ABLACIÓN DE MERCHANTS ESPECÍFICOS
+# ------------------------------------------------------------
+# Sólo correr si merchant_r resulta importante.
+# Prueba los merchants con mayor contribución al PSI categórico.
+# ============================================================
+
+def merchant_specific_ablation(
+    model,
+    ref_dataset,
+    oot_dataset,
+    device,
+    merchant_breakdown,
+    neutral_values,
+    score_edges,
+    ref_score_original,
+    oot_score_original,
+    seq_num_cols,
+    static_features,
+    top_k=15
+):
+    if merchant_breakdown is None or len(merchant_breakdown) == 0:
+        return pd.DataFrame()
+
+    base_psi = psi_from_edges(
+        ref_score_original,
+        oot_score_original,
+        score_edges
+    )
+
+    candidates = (
+        merchant_breakdown
+        .sort_values(
+            "psi_contribution",
+            ascending=False
+        )
+        .head(top_k)
+    )
+
+    rows = []
+
+    for row in candidates.itertuples(index=False):
+        merchant_id = int(row.category_id)
+
+        # Evitar PAD y UNK como merchant específico.
+        if merchant_id in (0, 1):
+            continue
+
+        intervention = {
+            "seq_cat_value": [
+                {
+                    "variable": "merchant_r",
+                    "target_id": merchant_id,
+                    "replacement_id": 0
+                }
+            ]
+        }
+
+        ref_mod, _ = score_dataset(
+            model,
+            ref_dataset,
+            device,
+            intervention=intervention,
+            neutral_values=neutral_values,
+            seq_num_cols=seq_num_cols,
+            static_features=static_features
+        )
+
+        oot_mod, _ = score_dataset(
+            model,
+            oot_dataset,
+            device,
+            intervention=intervention,
+            neutral_values=neutral_values,
+            seq_num_cols=seq_num_cols,
+            static_features=static_features
+        )
+
+        psi_new = psi_from_edges(
+            ref_mod,
+            oot_mod,
+            score_edges
+        )
+
+        rows.append({
+            "merchant_id": merchant_id,
+            "merchant": row.category,
+            "ref_share": row.ref_share,
+            "oot_share": row.oot_share,
+            "delta_share": row.delta_share,
+            "merchant_input_psi_contribution": row.psi_contribution,
+            "score_psi_original": base_psi,
+            "score_psi_after_removing_merchant": psi_new,
+            "score_psi_reduction": base_psi - psi_new,
+            "mean_abs_score_effect_ref": float(
+                np.mean(np.abs(ref_mod - ref_score_original))
+            ),
+            "mean_abs_score_effect_oot": float(
+                np.mean(np.abs(oot_mod - oot_score_original))
+            )
+        })
+
+    if len(rows) == 0:
+        return pd.DataFrame()
+
+    return (
+        pd.DataFrame(rows)
+        .sort_values(
+            "score_psi_reduction",
+            ascending=False
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# 16) UNIR INPUT PSI + IMPACTO EN SCORE
+# ============================================================
+
+def build_final_diagnostic(
+    input_drift,
+    attribution
+):
+    out = input_drift.merge(
+        attribution[
+            [
+                "block",
+                "variable",
+                "psi_score_original",
+                "psi_score_after_ablation",
+                "psi_reduction",
+                "mean_abs_score_effect_ref",
+                "mean_abs_score_effect_oot",
+                "mean_signed_score_effect_ref",
+                "mean_signed_score_effect_oot"
+            ]
+        ],
+        on=["block", "variable"],
+        how="left"
+    )
+
+    out["drift_x_score_sensitivity"] = (
+        out["input_psi"]
+        * out["mean_abs_score_effect_oot"]
+    )
+
+    return (
+        out.sort_values(
+            [
+                "psi_reduction",
+                "drift_x_score_sensitivity"
+            ],
+            ascending=[False, False]
+        )
+        .reset_index(drop=True)
+    )
+
+
+# ============================================================
+# 17) PLOTS RÁPIDOS
+# ============================================================
+
+def plot_top_input_psi(input_drift, top_n=15):
+    x = (
+        input_drift
+        .head(top_n)
+        .sort_values("input_psi")
+    )
+
+    plt.figure(figsize=(9, 6))
+    plt.barh(
+        x["variable"],
+        x["input_psi"]
+    )
+    plt.xlabel("Input PSI")
+    plt.title("Variables con mayor drift de entrada")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_top_score_psi_reduction(attribution, top_n=15):
+    x = (
+        attribution
+        .head(top_n)
+        .sort_values("psi_reduction")
+    )
+
+    plt.figure(figsize=(9, 6))
+    plt.barh(
+        x["variable"],
+        x["psi_reduction"]
+    )
+    plt.xlabel("Reducción del PSI del score al neutralizar")
+    plt.title("Componentes que más explican el drift del score")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_score_distributions(ref_score, oot_score):
+    plt.figure(figsize=(8, 5))
+    plt.hist(
+        ref_score,
+        bins=30,
+        density=True,
+        alpha=0.5,
+        label="REF"
+    )
+    plt.hist(
+        oot_score,
+        bins=30,
+        density=True,
+        alpha=0.5,
+        label="OOT"
+    )
+    plt.xlabel("Risk score")
+    plt.ylabel("Density")
+    plt.title("Distribución del score: REF vs OOT")
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+
+# ============================================================
+# 18) EJECUCIÓN MAESTRA
+# ============================================================
+
+def run_full_drift_diagnostic(
+    model,
+    train_dataset,
+    ref_dataset,
+    oot_dataset,
+    device,
+    seq_num_cols,
+    cat_seq_cols,
+    static_features,
+    vocabs,
+    ref_frame=None,
+    oot_frame=None,
+    merchant_top_k=15
+):
+    print("\n" + "=" * 70)
+    print("1) INPUT DRIFT")
+    print("=" * 70)
+
+    input_drift = diagnose_input_drift(
+        ref_dataset,
+        oot_dataset,
+        seq_num_cols,
+        cat_seq_cols,
+        static_features
+    )
+
+    print(
+        input_drift[
+            [
+                "block",
+                "variable",
+                "input_psi",
+                "ref_mean",
+                "oot_mean",
+                "ref_zero_rate",
+                "oot_zero_rate",
+                "ref_unk_rate",
+                "oot_unk_rate"
+            ]
+        ].to_string(index=False)
+    )
+
+    print("\n" + "=" * 70)
+    print("2) UNK / OTHER")
+    print("=" * 70)
+
+    token_drift = special_token_drift(
+        ref_dataset,
+        oot_dataset,
+        vocabs,
+        cat_seq_cols
+    )
+
+    if len(token_drift):
+        print(token_drift.to_string(index=False))
+    else:
+        print("No se encontraron tokens especiales para reportar.")
+
+    print("\n" + "=" * 70)
+    print("3) ATRIBUCIÓN DEL PSI DEL SCORE POR VARIABLE")
+    print("=" * 70)
+
+    attribution, baseline = component_psi_attribution(
+        model=model,
+        train_dataset=train_dataset,
+        ref_dataset=ref_dataset,
+        oot_dataset=oot_dataset,
+        device=device,
+        seq_num_cols=seq_num_cols,
+        cat_seq_cols=cat_seq_cols,
+        static_features=static_features
+    )
+
+    print("PSI SCORE ORIGINAL:", baseline["psi_score"])
+    print("\nREF performance:", baseline["ref_performance"])
+    print("OOT performance:", baseline["oot_performance"])
+
+    print(
+        attribution[
+            [
+                "block",
+                "variable",
+                "psi_score_original",
+                "psi_score_after_ablation",
+                "psi_reduction",
+                "mean_abs_score_effect_ref",
+                "mean_abs_score_effect_oot"
+            ]
+        ].to_string(index=False)
+    )
+
+    print("\n" + "=" * 70)
+    print("4) ATRIBUCIÓN POR BLOQUES")
+    print("=" * 70)
+
+    block_attr = block_psi_attribution(
+        model=model,
+        ref_dataset=ref_dataset,
+        oot_dataset=oot_dataset,
+        device=device,
+        neutral_values=baseline["neutral_values"],
+        score_edges=baseline["score_edges"],
+        ref_score_original=baseline["ref_score"],
+        oot_score_original=baseline["oot_score"],
+        seq_num_cols=seq_num_cols,
+        cat_seq_cols=cat_seq_cols,
+        static_features=static_features
+    )
+
+    print(block_attr.to_string(index=False))
+
+    print("\n" + "=" * 70)
+    print("5) HIDDEN STATE DRIFT")
+    print("=" * 70)
+
+    hidden_table, hidden_summary = hidden_state_drift(
+        model,
+        ref_dataset,
+        oot_dataset,
+        device
+    )
+
+    print("Hidden summary:")
+    print(hidden_summary)
+    print("\nTop hidden units:")
+    print(hidden_table.head(15).to_string(index=False))
+
+    print("\n" + "=" * 70)
+    print("6) FIRST USE AUDIT")
+    print("=" * 70)
+
+    first_use_model, first_use_raw = first_use_audit(
+        ref_dataset=ref_dataset,
+        oot_dataset=oot_dataset,
+        static_features=static_features,
+        ref_frame=ref_frame,
+        oot_frame=oot_frame
+    )
+
+    if len(first_use_model):
+        print("\nModelo:")
+        print(first_use_model.to_string(index=False))
+
+    if first_use_raw is not None:
+        print("\nBase original:")
+        print(first_use_raw.to_string(index=False))
+
+    print("\n" + "=" * 70)
+    print("7) BREAKDOWN DE CATEGÓRICAS")
+    print("=" * 70)
+
+    categorical_breakdowns = all_categorical_breakdowns(
+        ref_dataset,
+        oot_dataset,
+        cat_seq_cols,
+        vocabs,
+        top_n_per_variable=30
+    )
+
+    for variable, table in categorical_breakdowns.items():
+        print(f"\n--- {variable} ---")
+        print(table.head(15).to_string(index=False))
+
+    print("\n" + "=" * 70)
+    print("8) MERCHANT SPECIFIC ABLATION")
+    print("=" * 70)
+
+    merchant_ablation = pd.DataFrame()
+
+    if "merchant_r" in categorical_breakdowns:
+        merchant_ablation = merchant_specific_ablation(
+            model=model,
+            ref_dataset=ref_dataset,
+            oot_dataset=oot_dataset,
+            device=device,
+            merchant_breakdown=categorical_breakdowns["merchant_r"],
+            neutral_values=baseline["neutral_values"],
+            score_edges=baseline["score_edges"],
+            ref_score_original=baseline["ref_score"],
+            oot_score_original=baseline["oot_score"],
+            seq_num_cols=seq_num_cols,
+            static_features=static_features,
+            top_k=merchant_top_k
+        )
+
+    if len(merchant_ablation):
+        print(merchant_ablation.to_string(index=False))
+    else:
+        print("No se pudo generar ablación específica de merchant.")
+
+    print("\n" + "=" * 70)
+    print("9) TABLA FINAL")
+    print("=" * 70)
+
+    final_diagnostic = build_final_diagnostic(
+        input_drift,
+        attribution
+    )
+
+    print(
+        final_diagnostic[
+            [
+                "block",
+                "variable",
+                "input_psi",
+                "psi_reduction",
+                "mean_abs_score_effect_oot",
+                "drift_x_score_sensitivity",
+                "ref_zero_rate",
+                "oot_zero_rate",
+                "ref_unk_rate",
+                "oot_unk_rate"
+            ]
+        ].to_string(index=False)
+    )
+
+    return {
+        "input_drift": input_drift,
+        "special_token_drift": token_drift,
+        "attribution": attribution,
+        "block_attribution": block_attr,
+        "hidden_table": hidden_table,
+        "hidden_summary": hidden_summary,
+        "first_use_model": first_use_model,
+        "first_use_raw": first_use_raw,
+        "categorical_breakdowns": categorical_breakdowns,
+        "merchant_ablation": merchant_ablation,
+        "final_diagnostic": final_diagnostic,
+        "baseline": baseline
+    }
+
+
+# ============================================================
+# 19) CORRER TODO
+# ============================================================
+
+results = run_full_drift_diagnostic(
+    model=model2,
+    train_dataset=train_dataset,
+    ref_dataset=REF_DATASET,
+    oot_dataset=OOT_DATASET,
+    device=device,
+    seq_num_cols=SEQ_NUM_COLS,
+    cat_seq_cols=CAT_SEQ_COLS,
+    static_features=STATIC_FEATURES,
+    vocabs=vocabs,
+    ref_frame=REF_FRAME,
+    oot_frame=OOT_FRAME,
+    merchant_top_k=15
+)
+
+
+# ============================================================
+# 20) ACCESOS RÁPIDOS
+# ============================================================
+
+print("\nTOP 10 VARIABLES POR REDUCCIÓN DE PSI DEL SCORE")
+print(
+    results["final_diagnostic"]
+    .head(10)[
+        [
+            "block",
+            "variable",
+            "input_psi",
+            "psi_reduction",
+            "mean_abs_score_effect_oot"
+        ]
+    ]
+)
+
+print("\nBLOQUES")
+print(
+    results["block_attribution"]
+)
+
+print("\nFIRST USE")
+print(
+    results["first_use_model"]
+)
+
+print("\nMERCHANTS")
+print(
+    results["merchant_ablation"]
+    .head(15)
+)
+
+
+# ============================================================
+# 21) PLOTS OPCIONALES
+# ============================================================
+
+plot_top_input_psi(
+    results["input_drift"],
+    top_n=15
+)
+
+plot_top_score_psi_reduction(
+    results["attribution"],
+    top_n=15
+)
+
+plot_score_distributions(
+    results["baseline"]["ref_score"],
+    results["baseline"]["oot_score"]
+)
